@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Proxifly Switcher</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <!-- ─── Header ─────────────────────────────── -->
+  <header>
+    <div class="header-row">
+      <h1>🌐 Proxifly</h1>
+      <label class="switch" title="Enable / Disable proxy">
+        <input type="checkbox" id="toggleEnabled" />
+        <span class="slider"></span>
+      </label>
+    </div>
+    <p id="statusLine" class="status off">Proxy OFF</p>
+  </header>
+
+  <!-- ─── Tabs ───────────────────────────────── -->
+  <nav class="tabs">
+    <button class="tab active" data-tab="proxies">Proxies</button>
+    <button class="tab" data-tab="rules">URL Rules</button>
+  </nav>
+
+  <!-- ─── Proxies Tab ────────────────────────── -->
+  <section id="tab-proxies" class="tab-content active">
+    <div class="toolbar">
+      <select id="filterCountry">
+        <option value="">All countries</option>
+      </select>
+      <select id="filterProtocol">
+        <option value="">All protocols</option>
+        <option value="http">HTTP</option>
+        <option value="https">HTTPS</option>
+        <option value="socks4">SOCKS4</option>
+        <option value="socks5">SOCKS5</option>
+      </select>
+      <button id="btnRefresh" title="Refresh proxy list">⟳</button>
+    </div>
+
+    <div class="proxy-count-row">
+      <div class="proxy-count">
+        <span id="shownCount">0</span> / <span id="totalCount">0</span> proxies
+        <span id="lastFetch" class="muted"></span>
+      </div>
+      <button id="btnTestAll" title="Test all filtered proxies">Test All</button>
+    </div>
+
+    <div id="testAllProgress" class="test-all-progress hidden">
+      <div class="progress-bar"><div class="progress-fill" id="progressFill"></div></div>
+      <span id="progressText">0 / 0</span>
+      <button id="btnStopTest" class="btn-stop" title="Stop testing">Stop</button>
+    </div>
+
+    <div id="proxyList" class="proxy-list"></div>
+  </section>
+
+  <!-- ─── URL Rules Tab ──────────────────────── -->
+  <section id="tab-rules" class="tab-content">
+    <p class="hint">
+      Add URL patterns where the proxy should be used.<br />
+      Examples: <code>*://example.com/*</code>, <code>*://*.google.com/*</code>
+    </p>
+    <div class="add-rule">
+      <input type="text" id="inputPattern" placeholder="*://website.com/*" />
+      <button id="btnAddPattern">Add</button>
+    </div>
+    <ul id="patternList" class="pattern-list"></ul>
+  </section>
+
+  <script src="popup.js"></script>
+</body>
+</html>
