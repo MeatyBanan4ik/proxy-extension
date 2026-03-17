@@ -93,23 +93,129 @@ h1 {
 .tab-content { display: none; padding: 12px 14px; }
 .tab-content.active { display: block; }
 
+/* ── Source bar ──────────────────────────── */
+.source-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.source-toggle {
+  display: flex;
+  border: 1px solid #333;
+  border-radius: 6px;
+  overflow: hidden;
+}
+.source-btn {
+  padding: 5px 12px;
+  border: none;
+  background: transparent;
+  color: #888;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: .2s;
+}
+.source-btn:hover { color: #ccc; }
+.source-btn.active {
+  background: #e94560;
+  color: #fff;
+}
+
 /* ── Toolbar ─────────────────────────────── */
 .toolbar {
   display: flex;
   gap: 6px;
   margin-bottom: 8px;
 }
-.toolbar select {
+/* ── Multi-select ────────────────────────── */
+.multi-select {
   flex: 1;
+  position: relative;
+  min-width: 0;
+}
+.ms-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   padding: 6px 8px;
   border: 1px solid #333;
   border-radius: 6px;
   background: #0f3460;
   color: #ddd;
   font-size: 12px;
+  cursor: pointer;
+  min-height: 30px;
+  outline: none;
+  user-select: none;
+}
+.ms-header:focus, .multi-select.open .ms-header { border-color: #e94560; }
+.ms-arrow { font-size: 10px; color: #888; margin-left: 4px; flex-shrink: 0; }
+.ms-label {
+  flex: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.ms-dropdown {
+  display: none;
+  position: absolute;
+  top: calc(100% + 3px);
+  left: 0;
+  right: 0;
+  background: #16213e;
+  border: 1px solid #e94560;
+  border-radius: 6px;
+  z-index: 100;
+  max-height: 220px;
+  overflow: hidden;
+  flex-direction: column;
+}
+.multi-select.open .ms-dropdown { display: flex; }
+.ms-search {
+  padding: 6px 8px;
+  border: none;
+  border-bottom: 1px solid #333;
+  background: #0f3460;
+  color: #ddd;
+  font-size: 12px;
   outline: none;
 }
-.toolbar select:focus { border-color: #e94560; }
+.ms-options {
+  overflow-y: auto;
+  max-height: 180px;
+}
+.ms-options::-webkit-scrollbar { width: 4px; }
+.ms-options::-webkit-scrollbar-thumb { background: #333; border-radius: 2px; }
+.ms-option {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: #ddd;
+  cursor: pointer;
+  transition: background .1s;
+}
+.ms-option:hover { background: #0f3460; }
+.ms-option.selected { background: rgba(233,69,96,.15); color: #fff; }
+.ms-option .ms-check {
+  width: 14px; height: 14px;
+  border: 1px solid #555;
+  border-radius: 3px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  flex-shrink: 0;
+  color: transparent;
+}
+.ms-option.selected .ms-check {
+  border-color: #e94560;
+  background: #e94560;
+  color: #fff;
+}
 
 #btnRefresh {
   padding: 0 10px;
@@ -355,6 +461,33 @@ h1 {
   line-height: 1;
 }
 .pattern-remove:hover { color: #ff6b81; }
+
+/* ── Favorite button ─────────────────────── */
+.btn-fav {
+  border: none;
+  background: transparent;
+  font-size: 14px;
+  cursor: pointer;
+  padding: 2px 4px;
+  flex-shrink: 0;
+  color: #555;
+  transition: .2s;
+  line-height: 1;
+}
+.btn-fav:hover { color: #f0c040; }
+.btn-fav.is-fav { color: #f0c040; }
+
+.btn-clear-favs {
+  padding: 4px 10px;
+  border: 1px solid #555;
+  border-radius: 5px;
+  background: transparent;
+  color: #888;
+  font-size: 11px;
+  cursor: pointer;
+  transition: .2s;
+}
+.btn-clear-favs:hover { border-color: #e94560; color: #e94560; }
 
 /* ── Empty state ─────────────────────────── */
 .empty {

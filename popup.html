@@ -22,22 +22,38 @@
   <!-- ─── Tabs ───────────────────────────────── -->
   <nav class="tabs">
     <button class="tab active" data-tab="proxies">Proxies</button>
+    <button class="tab" data-tab="favorites">Favorites</button>
     <button class="tab" data-tab="rules">URL Rules</button>
   </nav>
 
   <!-- ─── Proxies Tab ────────────────────────── -->
   <section id="tab-proxies" class="tab-content active">
+    <div class="source-bar">
+      <div class="source-toggle">
+        <button class="source-btn active" data-source="proxifly">Proxifly</button>
+        <button class="source-btn" data-source="geonode">Geonode</button>
+      </div>
+    </div>
     <div class="toolbar">
-      <select id="filterCountry">
-        <option value="">All countries</option>
-      </select>
-      <select id="filterProtocol">
-        <option value="">All protocols</option>
-        <option value="http">HTTP</option>
-        <option value="https">HTTPS</option>
-        <option value="socks4">SOCKS4</option>
-        <option value="socks5">SOCKS5</option>
-      </select>
+      <div class="multi-select" id="msCountry">
+        <div class="ms-header" tabindex="0">
+          <span class="ms-label">All countries</span>
+          <span class="ms-arrow">▾</span>
+        </div>
+        <div class="ms-dropdown">
+          <input type="text" class="ms-search" placeholder="Search country…" />
+          <div class="ms-options"></div>
+        </div>
+      </div>
+      <div class="multi-select" id="msProtocol">
+        <div class="ms-header" tabindex="0">
+          <span class="ms-label">All protocols</span>
+          <span class="ms-arrow">▾</span>
+        </div>
+        <div class="ms-dropdown">
+          <div class="ms-options"></div>
+        </div>
+      </div>
       <button id="btnRefresh" title="Refresh proxy list">⟳</button>
     </div>
 
@@ -56,6 +72,15 @@
     </div>
 
     <div id="proxyList" class="proxy-list"></div>
+  </section>
+
+  <!-- ─── Favorites Tab ─────────────────────── -->
+  <section id="tab-favorites" class="tab-content">
+    <div class="proxy-count-row">
+      <div class="proxy-count"><span id="favCount">0</span> saved proxies</div>
+      <button id="btnClearFavs" class="btn-clear-favs" title="Remove all favorites">Clear all</button>
+    </div>
+    <div id="favList" class="proxy-list"></div>
   </section>
 
   <!-- ─── URL Rules Tab ──────────────────────── -->
