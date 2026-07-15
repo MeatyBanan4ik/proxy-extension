@@ -1,15 +1,13 @@
 {
   "manifest_version": 3,
   "name": "Free Proxy Switcher",
-  "version": "2.0.0",
-  "description": "Free proxy switcher with 7 sources (Proxifly, Geonode, ProxyScrape, Monosans, TheSpeedX, OpenProxyList, Vakhov). Filter by country, test proxies, apply per-site rules or proxy everything.",
+  "version": "2.1.0",
+  "description": "Free proxy switcher with 7 sources. Background checking with certificate validation, auto mode that keeps the fastest working proxy applied, per-site rules or proxy everything.",
   "permissions": [
     "proxy",
     "storage",
     "tabs",
-    "scripting",
     "alarms",
-    "webNavigation",
     "clipboardWrite"
   ],
   "host_permissions": [

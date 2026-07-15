@@ -29,7 +29,7 @@ const pKey = (p) => `${p.protocol}://${p.proxy}`;
 
 let state = {};
 let allProxies = [];
-let testResults = {}; // pKey → { ok, ms, error }, persisted in session storage
+let testResults = {}; // pKey → { ok, ms, httpsOk, error, ts }, owned by background
 let favorites = {}; // pKey → proxy object
 let proxySource = "proxifly";
 let searchTerm = "";
@@ -39,6 +39,10 @@ let filters = {};
 const selectedSource = [];
 const selectedCountries = [];
 const selectedProtocols = [];
+
+// Auto-mode conditions; live references for the Auto tab dropdowns.
+const autoCountries = [];
+const autoProtocols = [];
 
 // Union of countries ever seen per server-filtered source, so narrowing the
 // geonode list to one country doesn't wipe the other options from the picker.
@@ -103,15 +107,8 @@ async function restoreFavorites() {
   }
 }
 
-async function saveTestResults() {
-  try { await chrome.storage.session.set({ testResults }); } catch (_) {}
-}
-
-async function restoreTestResults() {
-  try {
-    const data = await chrome.storage.session.get("testResults");
-    if (data.testResults) testResults = data.testResults;
-  } catch (_) {}
+async function loadTestResults() {
+  testResults = (await send({ action: "getCheckResults" })) || {};
 }
 
 // ── Favorites ────────────────────────────────────────────
@@ -141,6 +138,7 @@ function toast(msg, type = "info") {
 function updateStatus() {
   const line = $("#statusLine");
   $("#toggleEnabled").checked = !!state.enabled;
+  const auto = state.autoMode ? "AUTO · " : "";
 
   if (!state.enabled) {
     line.textContent = "Proxy OFF";
@@ -148,18 +146,18 @@ function updateStatus() {
     return;
   }
   if (!state.activeProxy) {
-    line.textContent = "ON — no proxy selected";
+    line.textContent = auto + (state.autoMode ? "ON — picking a proxy…" : "ON — no proxy selected");
     line.className = "status warn";
     return;
   }
   if (state.proxyMode !== "all" && (state.urlPatterns || []).length === 0) {
-    line.textContent = "ON — add URL rules or switch to All sites";
+    line.textContent = auto + "ON — add URL rules or switch to All sites";
     line.className = "status warn";
     return;
   }
   const p = state.activeProxy;
   const scope = state.proxyMode === "all" ? "all sites" : `${state.urlPatterns.length} rule${state.urlPatterns.length > 1 ? "s" : ""}`;
-  line.textContent = `ON — ${flag(p.country)} ${p.ip}:${p.port} · ${scope}`;
+  line.textContent = `${auto}ON — ${flag(p.country)} ${p.ip}:${p.port} · ${scope}`;
   line.className = "status on";
 }
 
@@ -190,12 +188,17 @@ function getVisibleProxies() {
     );
   }
 
-  // Working first (fastest on top), then untested (best score first), then failed.
+  // Working first (HTTPS-clean and fastest on top), then untested (best score
+  // first), then failed.
   list = list.slice().sort((a, b) => {
     const ra = testResults[pKey(a)], rb = testResults[pKey(b)];
     const aOk = ra?.ok ? 1 : 0, bOk = rb?.ok ? 1 : 0;
     if (aOk !== bOk) return bOk - aOk;
-    if (aOk && bOk) return (ra.ms || 9999) - (rb.ms || 9999);
+    if (aOk && bOk) {
+      const aS = ra.httpsOk ? 1 : 0, bS = rb.httpsOk ? 1 : 0;
+      if (aS !== bS) return bS - aS;
+      return (ra.ms || 9999) - (rb.ms || 9999);
+    }
     const aT = ra ? 1 : 0, bT = rb ? 1 : 0;
     if (aT !== bT) return aT - bT;
     return (b.score || 0) - (a.score || 0);
@@ -218,12 +221,20 @@ function anonBadge(a) {
   return `<span class="badge ${cls}">${escHtml(a)}</span>`;
 }
 
+function sslBadge(tr) {
+  if (!tr || !tr.ok) return "";
+  return tr.httpsOk
+    ? '<span class="badge ssl-ok" title="HTTPS works — no certificate errors">🔒 ssl</span>'
+    : '<span class="badge ssl-bad" title="HTTPS failed through this proxy — likely certificate errors">⚠ ssl</span>';
+}
+
 function renderCard(p, i, { showSource = false } = {}) {
   const key = pKey(p);
   const sel = state.activeProxy && pKey(state.activeProxy) === key ? "selected" : "";
   const tr = testResults[key];
   const btnClass = tr ? (tr.ok ? `btn-test ok ${speedClass(tr.ms)}` : "btn-test fail") : "btn-test";
   const btnText = tr ? (tr.ok ? `${tr.ms}ms` : "Fail") : "Test";
+  const btnTitle = tr && !tr.ok && tr.error ? escAttr(tr.error) : "Test proxy";
   const favClass = isFav(p) ? "btn-fav is-fav" : "btn-fav";
   const place = p.country + (p.city ? " · " + escHtml(p.city) : "");
   const srcTag = showSource && p.source ? `<span class="src-tag">${escHtml(SOURCES[p.source]?.label || p.source)}</span>` : "";
@@ -241,12 +252,29 @@ function renderCard(p, i, { showSource = false } = {}) {
         <span>${place}</span>
         ${p.score != null ? `<span title="source quality score">▲ ${escHtml(p.score)}</span>` : ""}
         ${anonBadge(p.anonymity)}
+        ${sslBadge(tr)}
         ${srcTag}
       </div>
     </div>
     <button class="${favClass}" data-idx="${i}" title="Favorite">★</button>
-    <button class="${btnClass}" data-idx="${i}" title="Test proxy">${btnText}</button>
+    <button class="${btnClass}" data-idx="${i}" title="${btnTitle}">${btnText}</button>
   </div>`;
+}
+
+// Re-render a single card in place (no resort, so the list doesn't jump).
+function updateCardInList(listEl, key) {
+  const filtered = listEl._filtered || [];
+  const idx = filtered.findIndex((p) => pKey(p) === key);
+  if (idx < 0) return;
+  const card = listEl.querySelectorAll(".proxy-card")[idx];
+  if (!card) return;
+  const showSource = listEl.id === "favList" || proxySource === ALL_SOURCES_ID;
+  card.outerHTML = renderCard(filtered[idx], idx, { showSource });
+}
+
+function updateCardByKey(key) {
+  updateCardInList($("#proxyList"), key);
+  updateCardInList($("#favList"), key);
 }
 
 // ── Render lists ─────────────────────────────────────────
@@ -347,11 +375,9 @@ function handleProxyListClick(listEl) {
       if (!proxy) return;
       testBtn.textContent = "…";
       testBtn.className = "btn-test testing";
-      const result = await send({ action: "testProxy", proxy });
+      const result = await send({ action: "checkProxy", proxy });
       testResults[pKey(proxy)] = result;
-      saveTestResults();
-      testBtn.textContent = result.ok ? `${result.ms}ms` : "Fail";
-      testBtn.className = result.ok ? "btn-test ok" : "btn-test fail";
+      updateCardByKey(pKey(proxy));
       return;
     }
 
@@ -366,59 +392,122 @@ function handleProxyListClick(listEl) {
   });
 }
 
-// ── Test All ─────────────────────────────────────────────
+// ── Background checks (Test All / progress / live events) ─
+// Checks run in the background service worker; the popup only reflects their
+// progress and can be closed mid-run.
 
-let testAllRunning = false;
-let testAllAbort = false;
+let checkRunning = false;
 
-function resetTestAllUI() {
-  $("#btnTestAll").disabled = false;
-  $("#btnTestAll").textContent = "Test All";
-  $("#testAllProgress").classList.add("hidden");
+function setCheckUI(running, done = 0, total = 0, ok = 0) {
+  checkRunning = running;
+  $("#btnTestAll").disabled = running;
+  $("#btnTestAll").textContent = running ? "Testing…" : "Test All";
+  $("#testAllProgress").classList.toggle("hidden", !running);
+  if (running && total > 0) {
+    $("#progressFill").style.width = `${(done / total) * 100}%`;
+    $("#progressText").textContent = `${done}/${total} (${ok} ok)`;
+  }
 }
 
 async function runTestAll() {
-  if (testAllRunning) return;
+  if (checkRunning) return;
   const { visible } = getVisibleProxies();
   if (visible.length === 0) return;
-
-  testAllRunning = true;
-  testAllAbort = false;
-  $("#btnTestAll").disabled = true;
-  $("#btnTestAll").textContent = "Testing…";
-  $("#testAllProgress").classList.remove("hidden");
-
-  const total = visible.length;
-  let done = 0, okCount = 0;
-
-  for (const p of visible) {
-    if (testAllAbort) break;
-
-    const listEl = $("#proxyList");
-    const idx = (listEl._filtered || []).findIndex((fp) => pKey(fp) === pKey(p));
-    const btn = idx >= 0 ? listEl.querySelectorAll(".proxy-card")[idx]?.querySelector(".btn-test") : null;
-    if (btn) { btn.textContent = "…"; btn.className = "btn-test testing"; }
-
-    const result = await send({ action: "testProxy", proxy: p });
-    if (testAllAbort) break;
-
-    testResults[pKey(p)] = result;
-    done++;
-    if (result.ok) okCount++;
-
-    $("#progressFill").style.width = `${(done / total) * 100}%`;
-    $("#progressText").textContent = `${done}/${total} (${okCount} ok)`;
-
-    if (btn) {
-      btn.textContent = result.ok ? `${result.ms}ms` : "Fail";
-      btn.className = result.ok ? "btn-test ok" : "btn-test fail";
-    }
+  const res = await send({ action: "checkProxies", proxies: visible });
+  if (!res?.started) {
+    toast(res?.error === "busy" ? "A check is already running" : "Couldn't start the check", "err");
+    return;
   }
+  setCheckUI(true, 0, res.total, 0);
+  renderCheckStatus({ running: true, done: 0, total: res.total, ok: 0 });
+}
 
-  saveTestResults();
-  testAllRunning = false;
-  resetTestAllUI();
+function checkStatusIsLive(cs) {
+  return !!cs && cs.running && Date.now() - (cs.updatedAt || 0) < 90000;
+}
+
+function renderCheckStatus(live) {
+  const el = $("#checkStatusLine");
+  const cs = live || state.checkStatus;
+  if (live?.running || checkStatusIsLive(cs)) {
+    el.textContent = `Checking… ${cs.done || 0}/${cs.total || 0} (${cs.ok || 0} working)`;
+    return;
+  }
+  if (cs?.finishedAt) {
+    const m = Math.max(0, Math.round((Date.now() - cs.finishedAt) / 60000));
+    el.textContent = `Last check ${m}m ago — ${cs.ok || 0}/${cs.done || 0} working`;
+    return;
+  }
+  el.textContent = "No checks yet";
+}
+
+chrome.runtime.onMessage.addListener((msg) => {
+  if (!msg || !msg.event) return;
+  if (msg.event === "check:result") {
+    testResults[msg.key] = msg.result;
+    updateCardByKey(msg.key);
+  } else if (msg.event === "check:progress") {
+    setCheckUI(true, msg.done, msg.total, msg.ok);
+    renderCheckStatus({ running: true, done: msg.done, total: msg.total, ok: msg.ok });
+  } else if (msg.event === "check:done") {
+    (async () => {
+      state = await send({ action: "getState" });
+      setCheckUI(false);
+      renderProxies();
+      renderFavorites();
+      renderCheckStatus();
+      updateStatus();
+      if (msg.error) toast(msg.error, "err");
+      else if (msg.netDown) toast("Network seems offline — check skipped", "err");
+    })();
+  } else if (msg.event === "auto:switched") {
+    (async () => {
+      state = await send({ action: "getState" });
+      renderProxies();
+      renderFavorites();
+      updateStatus();
+      renderAutoTab();
+      toast(`Auto: switched to ${msg.proxy.ip}:${msg.proxy.port}`, "ok");
+    })();
+  }
+});
+
+// ── Auto tab ─────────────────────────────────────────────
+
+function renderAutoTab() {
+  $("#toggleBgCheck").checked = !!state.bgCheck;
+  $("#selInterval").value = String(state.bgCheckIntervalMin || 10);
+  $("#toggleAuto").checked = !!state.autoMode;
+  const rules = state.autoRules || {};
+  $("#chkRequireHttps").checked = rules.requireHttps !== false;
+  $("#chkOnlyFavs").checked = !!rules.onlyFavorites;
+  $("#selMaxMs").value = String(rules.maxMs || 0);
+  $("#autoRulesBlock").classList.toggle("dimmed", !state.autoMode);
+  renderCheckStatus();
+}
+
+async function sendAutoRules() {
+  state = await send({
+    action: "setAutoRules",
+    rules: {
+      countries: [...autoCountries],
+      protocols: [...autoProtocols],
+      requireHttps: $("#chkRequireHttps").checked,
+      onlyFavorites: $("#chkOnlyFavs").checked,
+      maxMs: parseInt($("#selMaxMs").value) || 0,
+    },
+  });
+  updateStatus();
   renderProxies();
+  renderFavorites();
+}
+
+function populateAutoCountries() {
+  const seen = new Set(allProxies.map((p) => p.country));
+  Object.values(favorites).forEach((p) => seen.add(p.country));
+  autoCountries.forEach((c) => seen.add(c));
+  const options = [...seen].sort().map((cc) => ({ value: cc, label: `${flag(cc)} ${cc}` }));
+  $("#msAutoCountry")._ms?.setOptions(options);
 }
 
 // ── Sources & filters ────────────────────────────────────
@@ -487,6 +576,7 @@ async function doRefresh() {
   }
 
   populateCountries();
+  populateAutoCountries();
   renderProxies();
   $("#btnRefresh").classList.remove("spinning");
   refreshing = false;
@@ -550,13 +640,42 @@ function bindEvents() {
   $("#btnRefresh").addEventListener("click", doRefresh);
   $("#btnTestAll").addEventListener("click", runTestAll);
 
-  $("#btnStopTest").addEventListener("click", async () => {
-    testAllAbort = true;
-    testAllRunning = false;
-    await send({ action: "abortTest" });
-    resetTestAllUI();
-    renderProxies();
+  // Background broadcasts "check:done" after aborting, which resets the UI.
+  $("#btnStopTest").addEventListener("click", () => send({ action: "abortCheck" }));
+
+  $("#toggleBgCheck").addEventListener("change", async (e) => {
+    state = await send({
+      action: "setBgCheck",
+      enabled: e.target.checked,
+      intervalMin: parseInt($("#selInterval").value) || 10,
+    });
+    renderAutoTab();
   });
+
+  $("#selInterval").addEventListener("change", async (e) => {
+    state = await send({
+      action: "setBgCheck",
+      enabled: $("#toggleBgCheck").checked,
+      intervalMin: parseInt(e.target.value) || 10,
+    });
+  });
+
+  $("#toggleAuto").addEventListener("change", async (e) => {
+    state = await send({ action: "setAutoMode", enabled: e.target.checked });
+    renderAutoTab();
+    updateStatus();
+    renderProxies();
+    renderFavorites();
+  });
+
+  $("#btnCheckNow").addEventListener("click", async () => {
+    const res = await send({ action: "runCheckNow" });
+    if (!res?.started) toast("A check is already running", "err");
+  });
+
+  $("#chkRequireHttps").addEventListener("change", sendAutoRules);
+  $("#chkOnlyFavs").addEventListener("change", sendAutoRules);
+  $("#selMaxMs").addEventListener("change", sendAutoRules);
 
   let searchTimer;
   $("#inputSearch").addEventListener("input", (e) => {
@@ -621,9 +740,11 @@ function bindEvents() {
 // ── Init ─────────────────────────────────────────────────
 
 (async () => {
-  await Promise.all([loadState(), restoreUi(), restoreFavorites(), restoreTestResults()]);
+  await Promise.all([loadState(), restoreUi(), restoreFavorites(), loadTestResults()]);
 
   selectedSource.push(proxySource);
+  autoCountries.push(...(state.autoRules?.countries || []));
+  autoProtocols.push(...(state.autoRules?.protocols || []));
 
   const msSource = $("#msSource");
   msSource._singleSelect = true;
@@ -649,15 +770,31 @@ function bindEvents() {
     placeholder: "All countries",
   });
 
+  const PROTOCOL_OPTIONS = [
+    { value: "http", label: "HTTP" },
+    { value: "https", label: "HTTPS" },
+    { value: "socks4", label: "SOCKS4" },
+    { value: "socks5", label: "SOCKS5" },
+  ];
+
   initMultiSelect($("#msProtocol"), {
-    options: [
-      { value: "http", label: "HTTP" },
-      { value: "https", label: "HTTPS" },
-      { value: "socks4", label: "SOCKS4" },
-      { value: "socks5", label: "SOCKS5" },
-    ],
+    options: PROTOCOL_OPTIONS,
     selected: selectedProtocols,
     onChange: onFilterChange,
+    placeholder: "All protocols",
+  });
+
+  initMultiSelect($("#msAutoCountry"), {
+    options: [],
+    selected: autoCountries,
+    onChange: sendAutoRules,
+    placeholder: "All countries",
+  });
+
+  initMultiSelect($("#msAutoProtocol"), {
+    options: PROTOCOL_OPTIONS,
+    selected: autoProtocols,
+    onChange: sendAutoRules,
     placeholder: "All protocols",
   });
 
@@ -665,9 +802,17 @@ function bindEvents() {
   updateSourceUI();
   updateStatus();
   populateCountries();
+  populateAutoCountries();
   renderPatterns();
   renderModeUI();
   renderFavorites();
+  renderAutoTab();
+
+  // A background check may already be running — restore the progress UI.
+  if (checkStatusIsLive(state.checkStatus)) {
+    const cs = state.checkStatus;
+    setCheckUI(true, cs.done || 0, cs.total || 0, cs.ok || 0);
+  }
 
   // Refetch if the saved source differs from what background last fetched,
   // or nothing is cached yet.

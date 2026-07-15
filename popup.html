@@ -23,6 +23,7 @@
   <nav class="tabs">
     <button class="tab active" data-tab="proxies">Proxies</button>
     <button class="tab" data-tab="favorites">Favorites</button>
+    <button class="tab" data-tab="auto">Auto</button>
     <button class="tab" data-tab="rules">Rules</button>
   </nav>
 
@@ -91,6 +92,91 @@
       <button id="btnClearFavs" class="btn-clear-favs" title="Remove all favorites">Clear all</button>
     </div>
     <div id="favList" class="proxy-list tall"></div>
+  </section>
+
+  <!-- ─── Auto Tab ───────────────────────────── -->
+  <section id="tab-auto" class="tab-content">
+    <div class="setting-card">
+      <div class="setting-row">
+        <div class="setting-text">
+          <div class="setting-title">Background checking</div>
+          <div class="setting-sub">Re-test proxies on a schedule, even with this popup closed</div>
+        </div>
+        <label class="switch sm" title="Enable / disable background checking">
+          <input type="checkbox" id="toggleBgCheck" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="setting-row inline">
+        <span class="setting-label">Check every</span>
+        <select id="selInterval" class="select">
+          <option value="5">5 min</option>
+          <option value="10">10 min</option>
+          <option value="15">15 min</option>
+          <option value="30">30 min</option>
+          <option value="60">60 min</option>
+        </select>
+      </div>
+      <div class="check-status-row">
+        <span id="checkStatusLine" class="muted">No checks yet</span>
+        <button id="btnCheckNow" class="btn-mini">Check now</button>
+      </div>
+    </div>
+
+    <div class="setting-card">
+      <div class="setting-row">
+        <div class="setting-text">
+          <div class="setting-title">Auto mode</div>
+          <div class="setting-sub">The fastest working proxy is applied automatically; if it stops responding it is replaced</div>
+        </div>
+        <label class="switch sm" title="Enable / disable auto mode">
+          <input type="checkbox" id="toggleAuto" />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div id="autoRulesBlock">
+        <p class="hint">Only proxies matching these conditions are used:</p>
+        <div class="toolbar-row">
+          <div class="multi-select" id="msAutoCountry">
+            <div class="ms-header" tabindex="0">
+              <span class="ms-label">All countries</span>
+              <span class="ms-arrow">▾</span>
+            </div>
+            <div class="ms-dropdown">
+              <input type="text" class="ms-search" placeholder="Search country…" />
+              <div class="ms-options"></div>
+            </div>
+          </div>
+          <div class="multi-select" id="msAutoProtocol">
+            <div class="ms-header" tabindex="0">
+              <span class="ms-label">All protocols</span>
+              <span class="ms-arrow">▾</span>
+            </div>
+            <div class="ms-dropdown">
+              <div class="ms-options"></div>
+            </div>
+          </div>
+        </div>
+        <div class="setting-row inline">
+          <span class="setting-label">Max response time</span>
+          <select id="selMaxMs" class="select">
+            <option value="0">Any</option>
+            <option value="1000">&lt; 1s</option>
+            <option value="2000">&lt; 2s</option>
+            <option value="3000">&lt; 3s</option>
+            <option value="5000">&lt; 5s</option>
+          </select>
+        </div>
+        <label class="check-row" title="Reject proxies that break HTTPS (certificate errors)">
+          <input type="checkbox" id="chkRequireHttps" checked />
+          <span>No certificate errors (HTTPS must work)</span>
+        </label>
+        <label class="check-row">
+          <input type="checkbox" id="chkOnlyFavs" />
+          <span>Only favorites ★</span>
+        </label>
+      </div>
+    </div>
   </section>
 
   <!-- ─── Rules Tab ──────────────────────────── -->
