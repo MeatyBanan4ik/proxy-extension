@@ -1,23 +1,23 @@
 {
   "manifest_version": 3,
-  "name": "Proxifly Proxy Switcher",
-  "version": "1.0.0",
-  "description": "Free proxy switcher using proxifly/free-proxy-list. Filter by country, test proxies, apply per-site rules.",
+  "name": "Free Proxy Switcher",
+  "version": "2.0.0",
+  "description": "Free proxy switcher with 7 sources (Proxifly, Geonode, ProxyScrape, Monosans, TheSpeedX, OpenProxyList, Vakhov). Filter by country, test proxies, apply per-site rules or proxy everything.",
   "permissions": [
     "proxy",
     "storage",
-    "webRequest",
-    "activeTab",
     "tabs",
     "scripting",
     "alarms",
-    "webNavigation"
+    "webNavigation",
+    "clipboardWrite"
   ],
   "host_permissions": [
     "<all_urls>"
   ],
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   },
   "action": {
     "default_popup": "popup.html",

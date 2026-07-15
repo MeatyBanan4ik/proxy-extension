@@ -1,22 +1,23 @@
-// ── Proxifly Proxy Switcher – Background Service Worker ──
+// ── Proxy Switcher – Background Service Worker ───────────
 
-const PROXY_LIST_URL =
-  "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.json";
+import { fetchFromSource } from "./sources.js";
 
-const GEONODE_API_URL =
-  "https://proxylist.geonode.com/api/proxy-list";
+const TEST_TIMEOUT_MS = 10000;
+const REFRESH_PERIOD_MIN = 15;
 
 const DEFAULT_STATE = {
   enabled: false,
   activeProxy: null,
+  proxyMode: "rules", // "rules" — only matching URL patterns | "all" — every site
   urlPatterns: [],
   proxies: [],
   lastFetch: 0,
   testUrl: "http://httpbin.org/ip",
   proxySource: "proxifly",
+  fetchOpts: {}, // last server-side filter opts (geonode country/protocols)
 };
 
-// ── helpers ──────────────────────────────────────────────
+// ── state helpers ────────────────────────────────────────
 
 async function getState() {
   const data = await chrome.storage.local.get("state");
@@ -29,6 +30,8 @@ async function setState(patch) {
   await chrome.storage.local.set({ state: next });
   return next;
 }
+
+// ── PAC script ───────────────────────────────────────────
 
 function globToRegex(pattern) {
   const escaped = pattern
@@ -44,113 +47,68 @@ function pacSchemeFor(protocol) {
   return "PROXY";
 }
 
-// ── fetch proxy list ─────────────────────────────────────
+function buildPacScript(st) {
+  const { ip, port, protocol } = st.activeProxy;
+  const proxyReturn = JSON.stringify(`${pacSchemeFor(protocol)} ${ip}:${port}`);
+  const bypass =
+    'if (isPlainHostName(host) || host === "127.0.0.1" || host === "[::1]") return "DIRECT";';
 
-async function fetchProxifly() {
-  const res = await fetch(PROXY_LIST_URL);
-  const list = await res.json();
-  return list.map((p) => ({
-    proxy: p.proxy,
-    protocol: p.protocol,
-    ip: p.ip,
-    port: p.port,
-    https: p.https,
-    anonymity: p.anonymity,
-    score: p.score,
-    country: p.geolocation?.country || "??",
-    city: p.geolocation?.city || "Unknown",
-  }));
-}
-
-async function fetchGeonode(country, protocols) {
-  const protoStr = protocols?.length > 0 ? protocols.join(",") : "http,https,socks4,socks5";
-  const params = new URLSearchParams({
-    protocols: protoStr,
-    filterUpTime: "90",
-    limit: "500",
-    page: "1",
-    sort_by: "lastChecked",
-    sort_type: "desc",
-  });
-  if (country) params.set("country", country.toUpperCase());
-
-  const res = await fetch(`${GEONODE_API_URL}?${params}`);
-  if (!res.ok) {
-    console.error("[proxy-ext] geonode error:", res.status);
-    return [];
+  if (st.proxyMode === "all") {
+    return `function FindProxyForURL(url, host) { ${bypass} return ${proxyReturn}; }`;
   }
-  const json = await res.json();
-  const proxies = [];
-  for (const p of json.data || []) {
-    for (const proto of p.protocols || []) {
-      proxies.push({
-        proxy: `${p.ip}:${p.port}`,
-        protocol: proto,
-        ip: p.ip,
-        port: String(p.port),
-        https: proto === "https",
-        anonymity: p.anonymityLevel || "",
-        score: p.upTime ? Math.round(parseFloat(p.upTime)) : null,
-        country: p.country || "??",
-        city: p.city || "Unknown",
-      });
-    }
-  }
-  return proxies;
-}
 
-async function fetchProxies(source, geonodeCountry, geonodeProtocols) {
-  const src = source || "proxifly";
-  try {
-    const proxies = src === "geonode"
-      ? await fetchGeonode(geonodeCountry, geonodeProtocols)
-      : await fetchProxifly();
-    await setState({ proxies, lastFetch: Date.now(), proxySource: src });
-    return proxies;
-  } catch (e) {
-    console.error("[proxy-ext] fetch error:", e);
-    await setState({ proxySource: src });
-    return [];
-  }
-}
-
-// ── apply / clear proxy ──────────────────────────────────
-
-function buildPacScript(proxyInfo, patterns) {
-  const { ip, port, protocol } = proxyInfo;
-  const scheme = pacSchemeFor(protocol);
-  const regexArray = patterns
-    .map((p) => `new RegExp("^${globToRegex(p).source}$")`)
+  // JSON.stringify escapes backslashes/quotes so patterns can't break the PAC source.
+  const regexes = st.urlPatterns
+    .map((p) => `new RegExp(${JSON.stringify(globToRegex(p).source)})`)
     .join(",\n    ");
 
   return `
 function FindProxyForURL(url, host) {
+  ${bypass}
   var patterns = [
-    ${regexArray}
+    ${regexes}
   ];
   for (var i = 0; i < patterns.length; i++) {
-    if (patterns[i].test(url)) {
-      return "${scheme} ${ip}:${port}";
-    }
+    if (patterns[i].test(url)) return ${proxyReturn};
   }
   return "DIRECT";
 }`.trim();
 }
 
+function proxyShouldBeActive(st) {
+  return (
+    st.enabled &&
+    !!st.activeProxy &&
+    (st.proxyMode === "all" || st.urlPatterns.length > 0)
+  );
+}
+
 async function applyProxy() {
   const st = await getState();
-  if (!st.enabled || !st.activeProxy || st.urlPatterns.length === 0) {
-    return clearProxy();
-  }
-  const pac = buildPacScript(st.activeProxy, st.urlPatterns);
-  chrome.proxy.settings.set({
-    value: { mode: "pac_script", pacScript: { data: pac } },
+  if (!proxyShouldBeActive(st)) return clearProxy();
+  await chrome.proxy.settings.set({
+    value: { mode: "pac_script", pacScript: { data: buildPacScript(st) } },
     scope: "regular",
   });
 }
 
-function clearProxy() {
-  chrome.proxy.settings.clear({ scope: "regular" });
+async function clearProxy() {
+  await chrome.proxy.settings.clear({ scope: "regular" });
+}
+
+// ── fetch proxy list ─────────────────────────────────────
+
+async function fetchProxies(source, opts = {}) {
+  const src = source || "proxifly";
+  try {
+    const proxies = await fetchFromSource(src, opts);
+    await setState({ proxies, lastFetch: Date.now(), proxySource: src, fetchOpts: opts });
+    return { ok: true, count: proxies.length };
+  } catch (e) {
+    console.error("[proxy-ext] fetch error:", e);
+    await setState({ proxySource: src, fetchOpts: opts });
+    return { ok: false, count: 0, error: e.message };
+  }
 }
 
 // ── test tab management ──────────────────────────────────
@@ -159,30 +117,34 @@ let _testTabId = null;
 
 async function ensureTestTab() {
   if (_testTabId !== null) {
-    try { await chrome.tabs.get(_testTabId); return _testTabId; }
-    catch (_) { _testTabId = null; }
+    try {
+      await chrome.tabs.get(_testTabId);
+      return _testTabId;
+    } catch (_) {
+      _testTabId = null;
+    }
   }
   const tab = await chrome.tabs.create({ url: "about:blank", active: false });
   _testTabId = tab.id;
-  await new Promise((r) => setTimeout(r, 100));
   return _testTabId;
 }
 
 async function closeTestTab() {
   if (_testTabId !== null) {
-    try { await chrome.tabs.remove(_testTabId); } catch (_) {}
+    const id = _testTabId;
     _testTabId = null;
+    try { await chrome.tabs.remove(id); } catch (_) {}
   }
 }
 
-function waitForTabLoad(tabId, timeoutMs = 12000) {
+function waitForTabLoad(tabId, timeoutMs) {
   return new Promise((resolve) => {
     let settled = false;
     const done = (val) => {
       if (settled) return;
       settled = true;
       chrome.tabs.onUpdated.removeListener(onUpdated);
-      chrome.webNavigation?.onErrorOccurred?.removeListener?.(onError);
+      try { chrome.webNavigation.onErrorOccurred.removeListener(onError); } catch (_) {}
       clearTimeout(timer);
       resolve(val);
     };
@@ -193,37 +155,40 @@ function waitForTabLoad(tabId, timeoutMs = 12000) {
       if (id === tabId && info.status === "complete") done({ ok: true });
     }
     function onError(details) {
-      if (details.tabId === tabId) done({ ok: false, error: details.error || "nav_error" });
+      if (details.tabId === tabId && details.frameId === 0) {
+        done({ ok: false, error: details.error || "nav_error" });
+      }
     }
 
     chrome.tabs.onUpdated.addListener(onUpdated);
-    try { chrome.webNavigation?.onErrorOccurred?.addListener?.(onError); } catch (_) {}
+    try { chrome.webNavigation.onErrorOccurred.addListener(onError); } catch (_) {}
   });
 }
 
-// ── test a single proxy ──────────────────────────────────
-
+// Route the whole browser through the candidate proxy (no DIRECT fallback),
+// load the test URL in a hidden tab, then restore the user's proxy settings.
 async function testProxy(proxyInfo, testUrl) {
-  const url = testUrl || "http://httpbin.org/ip";
+  const url = testUrl || DEFAULT_STATE.testUrl;
   const { protocol, ip, port } = proxyInfo;
-  const scheme = pacSchemeFor(protocol);
+  const testPac = `function FindProxyForURL(u, h) { return "${pacSchemeFor(protocol)} ${ip}:${port}"; }`;
 
-  // Set PAC — no DIRECT fallback
-  const testPac = `function FindProxyForURL(u, h) { return "${scheme} ${ip}:${port}"; }`;
-  await new Promise((r) =>
-    chrome.proxy.settings.set(
-      { value: { mode: "pac_script", pacScript: { data: testPac } }, scope: "regular" }, r
-    )
-  );
+  await chrome.proxy.settings.set({
+    value: { mode: "pac_script", pacScript: { data: testPac } },
+    scope: "regular",
+  });
 
   let tabId;
-  try { tabId = await ensureTestTab(); }
-  catch (err) { await applyProxy(); return { ok: false, ms: -1, error: "tab_create: " + err.message }; }
+  try {
+    tabId = await ensureTestTab();
+  } catch (err) {
+    await applyProxy();
+    return { ok: false, ms: -1, error: "tab_create: " + err.message };
+  }
 
   const start = Date.now();
   try {
     await chrome.tabs.update(tabId, { url });
-    const loadResult = await waitForTabLoad(tabId, 12000);
+    const loadResult = await waitForTabLoad(tabId, TEST_TIMEOUT_MS);
     const ms = Date.now() - start;
 
     if (!loadResult.ok) return { ok: false, ms, error: loadResult.error };
@@ -238,7 +203,7 @@ async function testProxy(proxyInfo, testUrl) {
     } catch (_) {}
 
     try { await chrome.tabs.update(tabId, { url: "about:blank" }); } catch (_) {}
-    return { ok: true, ms, status: 200, body };
+    return { ok: true, ms, body };
   } catch (err) {
     _testTabId = null;
     return { ok: false, ms: Date.now() - start, error: err.message };
@@ -249,16 +214,18 @@ async function testProxy(proxyInfo, testUrl) {
 
 // ── dynamic icon ─────────────────────────────────────────
 
+function tabIsProxied(st, tabUrl) {
+  if (!tabUrl || !/^https?:/i.test(tabUrl)) return false;
+  if (st.proxyMode === "all") return true;
+  return st.urlPatterns.some((p) => globToRegex(p).test(tabUrl));
+}
+
 async function updateIcon(tabId, tabUrl) {
   const st = await getState();
 
   let iconKey = "off";
-  if (st.enabled && st.activeProxy) {
-    iconKey = "on";
-    if (tabUrl && st.urlPatterns.length > 0 &&
-        st.urlPatterns.some((p) => globToRegex(p).test(tabUrl))) {
-      iconKey = "active";
-    }
+  if (proxyShouldBeActive(st)) {
+    iconKey = tabIsProxied(st, tabUrl) ? "active" : "on";
   }
 
   const path = {
@@ -267,108 +234,122 @@ async function updateIcon(tabId, tabUrl) {
     128: `icons/icon-${iconKey}-128.png`,
   };
 
-  tabId ? chrome.action.setIcon({ tabId, path }) : chrome.action.setIcon({ path });
+  try {
+    tabId ? await chrome.action.setIcon({ tabId, path }) : await chrome.action.setIcon({ path });
+  } catch (_) {}
+}
+
+async function updateAllIcons() {
+  try {
+    for (const tab of await chrome.tabs.query({})) await updateIcon(tab.id, tab.url);
+  } catch (_) {}
+  await updateIcon(null, null);
 }
 
 chrome.tabs.onActivated.addListener(async (info) => {
-  try { const tab = await chrome.tabs.get(info.tabId); await updateIcon(info.tabId, tab.url); } catch (_) {}
+  try {
+    const tab = await chrome.tabs.get(info.tabId);
+    await updateIcon(info.tabId, tab.url);
+  } catch (_) {}
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   if (changeInfo.url || changeInfo.status === "complete") await updateIcon(tabId, tab.url);
 });
 
-async function updateAllIcons() {
-  try { for (const tab of await chrome.tabs.query({})) await updateIcon(tab.id, tab.url); } catch (_) {}
-  await updateIcon(null, null);
-}
-
 // ── message handler ──────────────────────────────────────
 
+const handlers = {
+  async getState() {
+    return getState();
+  },
+
+  async fetchProxies(msg) {
+    return fetchProxies(msg.source, msg.opts || {});
+  },
+
+  async setEnabled(msg) {
+    const st = await setState({ enabled: msg.enabled });
+    await applyProxy();
+    await updateAllIcons();
+    return st;
+  },
+
+  async setActiveProxy(msg) {
+    const st = await setState({ activeProxy: msg.proxy });
+    if (st.enabled) await applyProxy();
+    await updateAllIcons();
+    return st;
+  },
+
+  async setProxyMode(msg) {
+    const mode = msg.mode === "all" ? "all" : "rules";
+    const st = await setState({ proxyMode: mode });
+    await applyProxy();
+    await updateAllIcons();
+    return st;
+  },
+
+  async addUrlPattern(msg) {
+    const cur = await getState();
+    const patterns = cur.urlPatterns.includes(msg.pattern)
+      ? cur.urlPatterns
+      : [...cur.urlPatterns, msg.pattern];
+    await setState({ urlPatterns: patterns });
+    await applyProxy();
+    await updateAllIcons();
+    return { patterns };
+  },
+
+  async removeUrlPattern(msg) {
+    const cur = await getState();
+    const patterns = cur.urlPatterns.filter((p) => p !== msg.pattern);
+    await setState({ urlPatterns: patterns });
+    await applyProxy();
+    await updateAllIcons();
+    return { patterns };
+  },
+
+  async testProxy(msg) {
+    const result = await testProxy(msg.proxy, msg.testUrl);
+    await closeTestTab();
+    return result;
+  },
+
+  async abortTest() {
+    await closeTestTab();
+    return { ok: true };
+  },
+};
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
-  (async () => {
-    switch (msg.action) {
-      case "getState":
-        sendResponse(await getState());
-        break;
-
-      case "fetchProxies": {
-        const proxies = await fetchProxies(msg.source, msg.geonodeCountry, msg.geonodeProtocols);
-        sendResponse({ count: proxies.length });
-        break;
-      }
-
-      case "setEnabled": {
-        const st = await setState({ enabled: msg.enabled });
-        st.enabled ? await applyProxy() : clearProxy();
-        await updateAllIcons();
-        sendResponse(st);
-        break;
-      }
-
-      case "setActiveProxy": {
-        await setState({ activeProxy: msg.proxy });
-        const st = await getState();
-        if (st.enabled) await applyProxy();
-        await updateAllIcons();
-        sendResponse(st);
-        break;
-      }
-
-      case "addUrlPattern": {
-        const cur = await getState();
-        const patterns = [...cur.urlPatterns];
-        if (!patterns.includes(msg.pattern)) patterns.push(msg.pattern);
-        await setState({ urlPatterns: patterns });
-        if (cur.enabled) await applyProxy();
-        await updateAllIcons();
-        sendResponse({ patterns });
-        break;
-      }
-
-      case "removeUrlPattern": {
-        const cur = await getState();
-        const patterns = cur.urlPatterns.filter((p) => p !== msg.pattern);
-        await setState({ urlPatterns: patterns });
-        if (cur.enabled) await applyProxy();
-        await updateAllIcons();
-        sendResponse({ patterns });
-        break;
-      }
-
-      case "testProxy": {
-        const result = await testProxy(msg.proxy, msg.testUrl);
-        await closeTestTab();
-        sendResponse(result);
-        break;
-      }
-
-      case "abortTestAll":
-        await chrome.storage.local.set({ testAllAbort: true });
-        await closeTestTab();
-        sendResponse({ ok: true });
-        break;
-
-      default:
-        sendResponse({ error: "unknown action" });
-    }
-  })();
+  const handler = handlers[msg.action];
+  if (!handler) {
+    sendResponse({ error: "unknown action" });
+    return false;
+  }
+  handler(msg)
+    .then(sendResponse)
+    .catch((e) => sendResponse({ error: e.message }));
   return true;
 });
 
-// ── auto-refresh every 10 minutes ────────────────────────
+// ── auto-refresh & lifecycle ─────────────────────────────
 
-chrome.alarms.create("refreshProxies", { periodInMinutes: 10 });
+chrome.alarms.create("refreshProxies", { periodInMinutes: REFRESH_PERIOD_MIN });
+
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === "refreshProxies") {
-    const st = await getState();
-    fetchProxies(st.proxySource);
-  }
+  if (alarm.name !== "refreshProxies") return;
+  const st = await getState();
+  fetchProxies(st.proxySource, st.fetchOpts);
 });
-
-// ── initial fetch on install ─────────────────────────────
 
 chrome.runtime.onInstalled.addListener(() => {
   fetchProxies();
   updateAllIcons();
+});
+
+chrome.runtime.onStartup.addListener(async () => {
+  await applyProxy();
+  await updateAllIcons();
 });

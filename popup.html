@@ -3,14 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Proxifly Switcher</title>
+  <title>Proxy Switcher</title>
   <link rel="stylesheet" href="popup.css" />
 </head>
 <body>
   <!-- ─── Header ─────────────────────────────── -->
   <header>
     <div class="header-row">
-      <h1>🌐 Proxifly</h1>
+      <h1><span class="logo">⚡</span> Proxy Switcher</h1>
       <label class="switch" title="Enable / Disable proxy">
         <input type="checkbox" id="toggleEnabled" />
         <span class="slider"></span>
@@ -23,18 +23,25 @@
   <nav class="tabs">
     <button class="tab active" data-tab="proxies">Proxies</button>
     <button class="tab" data-tab="favorites">Favorites</button>
-    <button class="tab" data-tab="rules">URL Rules</button>
+    <button class="tab" data-tab="rules">Rules</button>
   </nav>
 
   <!-- ─── Proxies Tab ────────────────────────── -->
   <section id="tab-proxies" class="tab-content active">
-    <div class="source-bar">
-      <div class="source-toggle">
-        <button class="source-btn active" data-source="proxifly">Proxifly</button>
-        <button class="source-btn" data-source="geonode">Geonode</button>
+    <div class="toolbar-row">
+      <div class="multi-select ms-source" id="msSource">
+        <div class="ms-header" tabindex="0">
+          <span class="ms-label">Source</span>
+          <span class="ms-arrow">▾</span>
+        </div>
+        <div class="ms-dropdown">
+          <div class="ms-options"></div>
+        </div>
       </div>
+      <button id="btnRefresh" title="Refresh proxy list"><span class="refresh-icon">⟳</span></button>
     </div>
-    <div class="toolbar">
+
+    <div class="toolbar-row">
       <div class="multi-select" id="msCountry">
         <div class="ms-header" tabindex="0">
           <span class="ms-label">All countries</span>
@@ -54,7 +61,10 @@
           <div class="ms-options"></div>
         </div>
       </div>
-      <button id="btnRefresh" title="Refresh proxy list">⟳</button>
+    </div>
+
+    <div class="toolbar-row">
+      <input type="text" id="inputSearch" class="search-input" placeholder="🔍 Search by IP, country or city…" />
     </div>
 
     <div class="proxy-count-row">
@@ -80,22 +90,32 @@
       <div class="proxy-count"><span id="favCount">0</span> saved proxies</div>
       <button id="btnClearFavs" class="btn-clear-favs" title="Remove all favorites">Clear all</button>
     </div>
-    <div id="favList" class="proxy-list"></div>
+    <div id="favList" class="proxy-list tall"></div>
   </section>
 
-  <!-- ─── URL Rules Tab ──────────────────────── -->
+  <!-- ─── Rules Tab ──────────────────────────── -->
   <section id="tab-rules" class="tab-content">
-    <p class="hint">
-      Add URL patterns where the proxy should be used.<br />
-      Examples: <code>*://example.com/*</code>, <code>*://*.google.com/*</code>
-    </p>
-    <div class="add-rule">
-      <input type="text" id="inputPattern" placeholder="*://website.com/*" />
-      <button id="btnAddPattern">Add</button>
+    <p class="hint">Where should the proxy apply?</p>
+    <div class="mode-seg" id="modeSeg">
+      <button class="seg-btn active" data-mode="rules">Only URL rules</button>
+      <button class="seg-btn" data-mode="all">All sites</button>
     </div>
-    <ul id="patternList" class="pattern-list"></ul>
+
+    <div id="rulesBlock">
+      <p class="hint">
+        Patterns: <code>*://example.com/*</code>, <code>*://*.google.com/*</code>
+      </p>
+      <div class="add-rule">
+        <input type="text" id="inputPattern" placeholder="*://website.com/*" />
+        <button id="btnAddPattern">Add</button>
+      </div>
+      <button id="btnAddCurrentSite" class="btn-current-site">＋ Add current site</button>
+      <ul id="patternList" class="pattern-list"></ul>
+    </div>
   </section>
 
-  <script src="popup.js"></script>
+  <div id="toast" class="toast"></div>
+
+  <script type="module" src="popup.js"></script>
 </body>
 </html>

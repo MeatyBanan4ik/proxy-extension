@@ -1,39 +1,48 @@
-// ── Proxifly Popup ──────────────────────────────────────
+// ── Proxy Switcher Popup ─────────────────────────────────
+
+import { SOURCES, ALL_SOURCES_ID } from "./sources.js";
+import { initMultiSelect, closeAllDropdowns } from "./multiselect.js";
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
 
+const LIST_LIMIT = 200;
+
 function flag(cc) {
-  if (!cc || cc === "??" || cc.length !== 2) return "\u{1F30D}";
+  if (!cc || cc === "??" || cc.length !== 2) return "🌍";
   return String.fromCodePoint(
     ...[...cc.toUpperCase()].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65)
   );
 }
 
 function escHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 function escAttr(s) {
-  return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
+  return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
 }
+
+// Unique key for a proxy: same ip:port can appear with different protocols.
+const pKey = (p) => `${p.protocol}://${p.proxy}`;
 
 // ── State ────────────────────────────────────────────────
 
 let state = {};
 let allProxies = [];
-let testResults = {};
+let testResults = {}; // pKey → { ok, ms, error }, persisted in session storage
+let favorites = {}; // pKey → proxy object
 let proxySource = "proxifly";
-let favorites = {}; // key: "ip:port" → proxy object
+let searchTerm = "";
 
-// Per-source filters (persisted separately)
-let filters = {
-  proxifly: { countries: [], protocols: [] },
-  geonode:  { countries: [], protocols: [] },
-};
+// Per-source filters; arrays below are live references used by the dropdowns.
+let filters = {};
+const selectedSource = [];
+const selectedCountries = [];
+const selectedProtocols = [];
 
-// Active filter arrays — always point to current source
-let selectedCountries = [];
-let selectedProtocols = [];
+// Union of countries ever seen per server-filtered source, so narrowing the
+// geonode list to one country doesn't wipe the other options from the picker.
+const countryOptionsCache = {};
 
 // ── Messaging ────────────────────────────────────────────
 
@@ -44,11 +53,13 @@ async function loadState() {
   allProxies = state.proxies || [];
 }
 
-// ── Filter persistence ───────────────────────────────────
+// ── Persistence ──────────────────────────────────────────
 
 function snapshotFilters() {
-  filters[proxySource].countries = [...selectedCountries];
-  filters[proxySource].protocols = [...selectedProtocols];
+  filters[proxySource] = {
+    countries: [...selectedCountries],
+    protocols: [...selectedProtocols],
+  };
 }
 
 function loadFiltersForSource(src) {
@@ -59,19 +70,24 @@ function loadFiltersForSource(src) {
   selectedProtocols.push(...f.protocols);
 }
 
-async function saveFilters() {
+async function saveUi() {
   snapshotFilters();
-  await chrome.storage.local.set({ _proxySource: proxySource, _filters: filters });
+  await chrome.storage.local.set({ _ui: { source: proxySource, filters } });
 }
 
-async function restoreFilters() {
-  const data = await chrome.storage.local.get(["_proxySource", "_filters"]);
-  if (data._proxySource) proxySource = data._proxySource;
-  if (data._filters) filters = data._filters;
+async function restoreUi() {
+  const data = await chrome.storage.local.get(["_ui", "_proxySource", "_filters"]);
+  if (data._ui) {
+    proxySource = data._ui.source || proxySource;
+    filters = data._ui.filters || {};
+  } else {
+    // migrate from the pre-2.0 keys
+    if (data._proxySource) proxySource = data._proxySource;
+    if (data._filters) filters = data._filters;
+  }
+  if (proxySource !== ALL_SOURCES_ID && !SOURCES[proxySource]) proxySource = "proxifly";
   loadFiltersForSource(proxySource);
 }
-
-// ── Favorites persistence ────────────────────────────────
 
 async function saveFavorites() {
   await chrome.storage.local.set({ _favorites: favorites });
@@ -79,155 +95,81 @@ async function saveFavorites() {
 
 async function restoreFavorites() {
   const data = await chrome.storage.local.get("_favorites");
-  if (data._favorites) favorites = data._favorites;
+  if (!data._favorites) return;
+  // Re-key: pre-2.0 favorites were stored under "ip:port" without protocol.
+  favorites = {};
+  for (const p of Object.values(data._favorites)) {
+    if (p && p.proxy && p.protocol) favorites[pKey(p)] = p;
+  }
 }
 
-function isFav(proxy) { return !!favorites[proxy.proxy]; }
+async function saveTestResults() {
+  try { await chrome.storage.session.set({ testResults }); } catch (_) {}
+}
 
-function toggleFav(proxy) {
-  if (favorites[proxy.proxy]) {
-    delete favorites[proxy.proxy];
-  } else {
-    favorites[proxy.proxy] = { ...proxy };
-  }
+async function restoreTestResults() {
+  try {
+    const data = await chrome.storage.session.get("testResults");
+    if (data.testResults) testResults = data.testResults;
+  } catch (_) {}
+}
+
+// ── Favorites ────────────────────────────────────────────
+
+const isFav = (p) => !!favorites[pKey(p)];
+
+function toggleFav(p) {
+  const key = pKey(p);
+  if (favorites[key]) delete favorites[key];
+  else favorites[key] = { ...p };
   saveFavorites();
 }
 
-// ── Multi-Select Component ───────────────────────────────
+// ── Toast ────────────────────────────────────────────────
 
-function initMultiSelect(container, { options, selected, onChange }) {
-  const header = container.querySelector(".ms-header");
-  const label = container.querySelector(".ms-label");
-  const optionsEl = container.querySelector(".ms-options");
-  const searchInput = container.querySelector(".ms-search");
-
-  let allOptions = options;
-  let searchTerm = "";
-
-  function updateLabel() {
-    if (selected.length === 0) {
-      label.textContent = container._singleSelect
-        ? "Select country"
-        : container.id === "msCountry" ? "All countries" : "All protocols";
-    } else if (selected.length <= 2) {
-      label.textContent = selected
-        .map((v) => allOptions.find((o) => o.value === v)?.label || v)
-        .join(", ");
-    } else {
-      label.textContent = `${selected.length} selected`;
-    }
-  }
-
-  function renderOptions() {
-    const list = searchTerm
-      ? allOptions.filter((o) => o.label.toLowerCase().includes(searchTerm.toLowerCase()))
-      : allOptions;
-
-    optionsEl.innerHTML = list
-      .map((o) => {
-        const sel = selected.includes(o.value) ? "selected" : "";
-        return `<div class="ms-option ${sel}" data-value="${escAttr(o.value)}">
-          <span class="ms-check">\u2713</span>
-          <span>${escHtml(o.label)}</span>
-        </div>`;
-      })
-      .join("");
-  }
-
-  function refresh() { updateLabel(); renderOptions(); }
-
-  header.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const wasOpen = container.classList.contains("open");
-    $$(".multi-select").forEach((ms) => ms.classList.remove("open"));
-    if (!wasOpen) {
-      container.classList.add("open");
-      if (searchInput) { searchInput.value = ""; searchTerm = ""; renderOptions(); setTimeout(() => searchInput.focus(), 0); }
-    }
-  });
-
-  if (searchInput) {
-    searchInput.addEventListener("input", (e) => { searchTerm = e.target.value; renderOptions(); });
-    searchInput.addEventListener("click", (e) => e.stopPropagation());
-  }
-
-  optionsEl.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const opt = e.target.closest(".ms-option");
-    if (!opt) return;
-    const value = opt.dataset.value;
-
-    if (container._singleSelect) {
-      const was = selected.indexOf(value);
-      selected.length = 0;
-      if (was < 0) selected.push(value);
-      refresh(); onChange(selected);
-      container.classList.remove("open");
-      return;
-    }
-
-    const idx = selected.indexOf(value);
-    idx >= 0 ? selected.splice(idx, 1) : selected.push(value);
-    refresh(); onChange(selected);
-  });
-
-  container._ms = {
-    setOptions(newOpts) {
-      allOptions = newOpts;
-      const valid = new Set(newOpts.map((o) => o.value));
-      for (let i = selected.length - 1; i >= 0; i--) {
-        if (!valid.has(selected[i])) selected.splice(i, 1);
-      }
-      refresh();
-    },
-    refresh,
-  };
-
-  refresh();
+let toastTimer;
+function toast(msg, type = "info") {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.className = `toast show ${type}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove("show"), 2200);
 }
 
-// ── Tabs ─────────────────────────────────────────────────
-
-$$(".tab").forEach((btn) => {
-  btn.addEventListener("click", () => {
-    $$(".tab").forEach((b) => b.classList.remove("active"));
-    $$(".tab-content").forEach((s) => s.classList.remove("active"));
-    btn.classList.add("active");
-    $(`#tab-${btn.dataset.tab}`).classList.add("active");
-  });
-});
-
-// ── Toggle ───────────────────────────────────────────────
-
-$("#toggleEnabled").addEventListener("change", async (e) => {
-  state = await send({ action: "setEnabled", enabled: e.target.checked });
-  updateStatus();
-});
+// ── Status line ──────────────────────────────────────────
 
 function updateStatus() {
-  const on = state.enabled && state.activeProxy;
   const line = $("#statusLine");
-  line.textContent = on ? `Proxy ON \u2014 ${state.activeProxy.ip}:${state.activeProxy.port}` : "Proxy OFF";
-  line.className = `status ${on ? "on" : "off"}`;
   $("#toggleEnabled").checked = !!state.enabled;
+
+  if (!state.enabled) {
+    line.textContent = "Proxy OFF";
+    line.className = "status off";
+    return;
+  }
+  if (!state.activeProxy) {
+    line.textContent = "ON — no proxy selected";
+    line.className = "status warn";
+    return;
+  }
+  if (state.proxyMode !== "all" && (state.urlPatterns || []).length === 0) {
+    line.textContent = "ON — add URL rules or switch to All sites";
+    line.className = "status warn";
+    return;
+  }
+  const p = state.activeProxy;
+  const scope = state.proxyMode === "all" ? "all sites" : `${state.urlPatterns.length} rule${state.urlPatterns.length > 1 ? "s" : ""}`;
+  line.textContent = `ON — ${flag(p.country)} ${p.ip}:${p.port} · ${scope}`;
+  line.className = "status on";
 }
 
-// ── Country filter ───────────────────────────────────────
-
-function populateCountries() {
-  const options = [...new Set(allProxies.map((p) => p.country))]
-    .sort()
-    .map((cc) => ({ value: cc, label: `${flag(cc)} ${cc}` }));
-  $("#msCountry")._ms.setOptions(options);
-}
-
-// ── Filtering & sorting ─────────────────────────────────
+// ── Filtering & sorting ──────────────────────────────────
 
 function getVisibleProxies() {
   let list = allProxies;
+  const serverFilter = SOURCES[proxySource]?.serverFilter;
 
-  // For proxifly, filter client-side; for geonode, API already filtered
-  if (proxySource !== "geonode") {
+  if (!serverFilter) {
     if (selectedCountries.length > 0) {
       const s = new Set(selectedCountries);
       list = list.filter((p) => s.has(p.country));
@@ -238,9 +180,19 @@ function getVisibleProxies() {
     }
   }
 
-  // Sort: working first (by speed), then untested (by score), then failed
+  if (searchTerm) {
+    const q = searchTerm.toLowerCase();
+    list = list.filter(
+      (p) =>
+        p.proxy.includes(q) ||
+        p.country.toLowerCase().includes(q) ||
+        (p.city && p.city.toLowerCase().includes(q))
+    );
+  }
+
+  // Working first (fastest on top), then untested (best score first), then failed.
   list = list.slice().sort((a, b) => {
-    const ra = testResults[a.proxy], rb = testResults[b.proxy];
+    const ra = testResults[pKey(a)], rb = testResults[pKey(b)];
     const aOk = ra?.ok ? 1 : 0, bOk = rb?.ok ? 1 : 0;
     if (aOk !== bOk) return bOk - aOk;
     if (aOk && bOk) return (ra.ms || 9999) - (rb.ms || 9999);
@@ -249,64 +201,84 @@ function getVisibleProxies() {
     return (b.score || 0) - (a.score || 0);
   });
 
-  return list.slice(0, 200);
+  return { visible: list.slice(0, LIST_LIMIT), matched: list.length };
 }
 
-// ── Render proxy card (shared) ───────────────────────────
+// ── Proxy card (shared by list & favorites) ──────────────
 
-function renderCard(p, i) {
-  const sel = state.activeProxy?.proxy === p.proxy ? "selected" : "";
-  const tr = testResults[p.proxy];
-  const btnClass = tr ? (tr.ok ? "btn-test ok" : "btn-test fail") : "btn-test";
+function speedClass(ms) {
+  if (ms < 2000) return "ok";
+  if (ms < 5000) return "slow";
+  return "slow";
+}
+
+function anonBadge(a) {
+  if (!a) return "";
+  const cls = a === "elite" ? "anon-elite" : a === "anonymous" ? "anon-anon" : "anon-transparent";
+  return `<span class="badge ${cls}">${escHtml(a)}</span>`;
+}
+
+function renderCard(p, i, { showSource = false } = {}) {
+  const key = pKey(p);
+  const sel = state.activeProxy && pKey(state.activeProxy) === key ? "selected" : "";
+  const tr = testResults[key];
+  const btnClass = tr ? (tr.ok ? `btn-test ok ${speedClass(tr.ms)}` : "btn-test fail") : "btn-test";
   const btnText = tr ? (tr.ok ? `${tr.ms}ms` : "Fail") : "Test";
   const favClass = isFav(p) ? "btn-fav is-fav" : "btn-fav";
+  const place = p.country + (p.city ? " · " + escHtml(p.city) : "");
+  const srcTag = showSource && p.source ? `<span class="src-tag">${escHtml(SOURCES[p.source]?.label || p.source)}</span>` : "";
 
   return `
   <div class="proxy-card ${sel}" data-idx="${i}">
     <span class="proxy-flag">${flag(p.country)}</span>
     <div class="proxy-info">
-      <div class="proxy-addr">${p.ip}:${p.port}</div>
+      <div class="proxy-addr">
+        <span class="addr-text">${escHtml(p.ip)}:${escHtml(p.port)}</span>
+        <button class="btn-copy" data-idx="${i}" title="Copy ip:port">⧉</button>
+      </div>
       <div class="proxy-meta">
-        <span class="badge badge-${p.protocol}">${p.protocol}</span>
-        <span>${p.country}${p.city !== "Unknown" ? " \u00B7 " + p.city : ""}</span>
-        <span>score ${p.score ?? "\u2013"}</span>
-        ${p.anonymity ? `<span>${p.anonymity}</span>` : ""}
+        <span class="badge badge-${escAttr(p.protocol)}">${escHtml(p.protocol)}</span>
+        <span>${place}</span>
+        ${p.score != null ? `<span title="source quality score">▲ ${escHtml(p.score)}</span>` : ""}
+        ${anonBadge(p.anonymity)}
+        ${srcTag}
       </div>
     </div>
-    <button class="${favClass}" data-idx="${i}" title="Favorite">\u2605</button>
+    <button class="${favClass}" data-idx="${i}" title="Favorite">★</button>
     <button class="${btnClass}" data-idx="${i}" title="Test proxy">${btnText}</button>
   </div>`;
 }
 
-// ── Render proxy list ────────────────────────────────────
+// ── Render lists ─────────────────────────────────────────
 
 function renderProxies() {
-  const show = getVisibleProxies();
+  const { visible, matched } = getVisibleProxies();
+  const showSource = proxySource === ALL_SOURCES_ID;
 
-  $("#shownCount").textContent = show.length + (allProxies.length > 200 ? "+" : "");
+  $("#shownCount").textContent = visible.length + (matched > LIST_LIMIT ? "+" : "");
   $("#totalCount").textContent = allProxies.length;
 
-  const tested = show.filter((p) => testResults[p.proxy]);
-  const working = tested.filter((p) => testResults[p.proxy]?.ok);
+  const tested = visible.filter((p) => testResults[pKey(p)]);
+  const working = tested.filter((p) => testResults[pKey(p)]?.ok);
 
-  if (state.lastFetch) {
-    const ago = Math.round((Date.now() - state.lastFetch) / 60000);
-    $("#lastFetch").textContent = tested.length > 0
-      ? `\u00B7 ${working.length} working / ${tested.length} tested`
-      : `\u00B7 updated ${ago}m ago`;
+  let sub = "";
+  if (tested.length > 0) {
+    sub = `· ${working.length} working / ${tested.length} tested`;
+  } else if (state.lastFetch) {
+    sub = `· updated ${Math.max(0, Math.round((Date.now() - state.lastFetch) / 60000))}m ago`;
   }
+  $("#lastFetch").textContent = sub;
 
   const list = $("#proxyList");
-  if (show.length === 0) {
-    list.innerHTML = '<div class="empty">No proxies found. Click \u27F3 to refresh.</div>';
+  if (visible.length === 0) {
+    list.innerHTML = '<div class="empty">No proxies found.<br>Try another source or click ⟳ to refresh.</div>';
+    list._filtered = [];
     return;
   }
 
-  list.innerHTML = show.map((p, i) => renderCard(p, i)).join("");
-  list._filtered = show;
+  list.innerHTML = visible.map((p, i) => renderCard(p, i, { showSource })).join("");
+  list._filtered = visible;
 }
-
-// ── Render favorites list ────────────────────────────────
 
 function renderFavorites() {
   const favs = Object.values(favorites);
@@ -314,22 +286,50 @@ function renderFavorites() {
 
   const list = $("#favList");
   if (favs.length === 0) {
-    list.innerHTML = '<div class="empty">No favorites yet. Star a proxy to save it here.</div>';
+    list.innerHTML = '<div class="empty">No favorites yet.<br>Star ★ a proxy to keep it here.</div>';
+    list._filtered = [];
     return;
   }
 
-  list.innerHTML = favs.map((p, i) => renderCard(p, i)).join("");
+  list.innerHTML = favs.map((p, i) => renderCard(p, i, { showSource: true })).join("");
   list._filtered = favs;
 }
 
-// ── Event: select / test / fav proxy ─────────────────────
+function renderSkeleton() {
+  $("#proxyList").innerHTML = Array.from({ length: 6 })
+    .map(() => `
+      <div class="proxy-card skeleton">
+        <span class="sk sk-flag"></span>
+        <div class="proxy-info">
+          <div class="sk sk-line w60"></div>
+          <div class="sk sk-line w80"></div>
+        </div>
+      </div>`)
+    .join("");
+}
+
+// ── List interactions (select / test / fav / copy) ───────
 
 function handleProxyListClick(listEl) {
   listEl.addEventListener("click", async (e) => {
     const filtered = listEl._filtered || [];
+    const copyBtn = e.target.closest(".btn-copy");
     const favBtn = e.target.closest(".btn-fav");
     const testBtn = e.target.closest(".btn-test");
     const card = e.target.closest(".proxy-card");
+
+    if (copyBtn) {
+      e.stopPropagation();
+      const proxy = filtered[parseInt(copyBtn.dataset.idx)];
+      if (!proxy) return;
+      try {
+        await navigator.clipboard.writeText(proxy.proxy);
+        toast(`Copied ${proxy.proxy}`, "ok");
+      } catch (_) {
+        toast("Copy failed", "err");
+      }
+      return;
+    }
 
     if (favBtn) {
       e.stopPropagation();
@@ -345,15 +345,17 @@ function handleProxyListClick(listEl) {
       e.stopPropagation();
       const proxy = filtered[parseInt(testBtn.dataset.idx)];
       if (!proxy) return;
-      testBtn.textContent = "\u2026"; testBtn.className = "btn-test testing";
+      testBtn.textContent = "…";
+      testBtn.className = "btn-test testing";
       const result = await send({ action: "testProxy", proxy });
-      testResults[proxy.proxy] = result;
+      testResults[pKey(proxy)] = result;
+      saveTestResults();
       testBtn.textContent = result.ok ? `${result.ms}ms` : "Fail";
       testBtn.className = result.ok ? "btn-test ok" : "btn-test fail";
       return;
     }
 
-    if (card) {
+    if (card && !card.classList.contains("skeleton")) {
       const proxy = filtered[parseInt(card.dataset.idx)];
       if (!proxy) return;
       state = await send({ action: "setActiveProxy", proxy });
@@ -364,61 +366,43 @@ function handleProxyListClick(listEl) {
   });
 }
 
-handleProxyListClick($("#proxyList"));
-handleProxyListClick($("#favList"));
-
-// ── Filter changes ───────────────────────────────────────
-
-function onFilterChange() {
-  if (proxySource === "geonode") {
-    // Geonode filters server-side — refetch
-    saveFilters();
-    doRefresh();
-    return;
-  }
-  renderProxies();
-  resetTestAll();
-  saveFilters();
-}
-
 // ── Test All ─────────────────────────────────────────────
 
 let testAllRunning = false;
 let testAllAbort = false;
 
-function resetTestAll() {
-  testAllRunning = false;
-  testAllAbort = false;
+function resetTestAllUI() {
   $("#btnTestAll").disabled = false;
   $("#btnTestAll").textContent = "Test All";
   $("#testAllProgress").classList.add("hidden");
 }
 
-$("#btnTestAll").addEventListener("click", async () => {
+async function runTestAll() {
   if (testAllRunning) return;
-  const proxies = getVisibleProxies();
-  if (proxies.length === 0) return;
+  const { visible } = getVisibleProxies();
+  if (visible.length === 0) return;
 
   testAllRunning = true;
   testAllAbort = false;
   $("#btnTestAll").disabled = true;
-  $("#btnTestAll").textContent = "Testing\u2026";
+  $("#btnTestAll").textContent = "Testing…";
   $("#testAllProgress").classList.remove("hidden");
 
-  const total = proxies.length;
+  const total = visible.length;
   let done = 0, okCount = 0;
 
-  for (const p of proxies) {
+  for (const p of visible) {
     if (testAllAbort) break;
 
-    const cards = $("#proxyList").querySelectorAll(".proxy-card");
-    const currentFiltered = $("#proxyList")._filtered || [];
-    const idx = currentFiltered.findIndex((fp) => fp.proxy === p.proxy);
-    const btn = idx >= 0 && cards[idx] ? cards[idx].querySelector(".btn-test") : null;
-    if (btn) { btn.textContent = "\u2026"; btn.className = "btn-test testing"; }
+    const listEl = $("#proxyList");
+    const idx = (listEl._filtered || []).findIndex((fp) => pKey(fp) === pKey(p));
+    const btn = idx >= 0 ? listEl.querySelectorAll(".proxy-card")[idx]?.querySelector(".btn-test") : null;
+    if (btn) { btn.textContent = "…"; btn.className = "btn-test testing"; }
 
     const result = await send({ action: "testProxy", proxy: p });
-    testResults[p.proxy] = result;
+    if (testAllAbort) break;
+
+    testResults[pKey(p)] = result;
     done++;
     if (result.ok) okCount++;
 
@@ -431,63 +415,84 @@ $("#btnTestAll").addEventListener("click", async () => {
     }
   }
 
+  saveTestResults();
   testAllRunning = false;
-  $("#btnTestAll").disabled = false;
-  $("#btnTestAll").textContent = "Test All";
+  resetTestAllUI();
   renderProxies();
-  setTimeout(() => { if (!testAllRunning) $("#testAllProgress").classList.add("hidden"); }, 3000);
-});
-
-$("#btnStopTest").addEventListener("click", async () => {
-  testAllAbort = true;
-  await send({ action: "abortTestAll" });
-  resetTestAll();
-  renderProxies();
-});
-
-// ── Source switcher ───────────────────────────────────────
-
-function updateSourceUI() {
-  $$(".source-btn").forEach((b) => b.classList.toggle("active", b.dataset.source === proxySource));
-  $("#msCountry")._singleSelect = proxySource === "geonode";
-  if ($("#msCountry")._ms) $("#msCountry")._ms.refresh();
-  if ($("#msProtocol")._ms) $("#msProtocol")._ms.refresh();
 }
 
-$$(".source-btn").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    if (btn.dataset.source === proxySource) return;
+// ── Sources & filters ────────────────────────────────────
 
-    snapshotFilters();
-    proxySource = btn.dataset.source;
-    loadFiltersForSource(proxySource);
+function sourceOptions() {
+  return [
+    { value: ALL_SOURCES_ID, label: "🌐 All sources" },
+    ...Object.entries(SOURCES).map(([id, s]) => ({ value: id, label: s.label })),
+  ];
+}
 
-    updateSourceUI();
-    saveFilters();
-    await doRefresh();
-  });
-});
+function populateCountries() {
+  const seen = new Set(allProxies.map((p) => p.country));
+
+  // For server-filtered sources keep every country seen so far selectable.
+  if (SOURCES[proxySource]?.serverFilter) {
+    const cache = (countryOptionsCache[proxySource] ||= new Set());
+    seen.forEach((c) => cache.add(c));
+    selectedCountries.forEach((c) => cache.add(c));
+    cache.forEach((c) => seen.add(c));
+  }
+
+  const options = [...seen].sort().map((cc) => ({ value: cc, label: `${flag(cc)} ${cc}` }));
+  $("#msCountry")._ms.setOptions(options);
+}
+
+function updateSourceUI() {
+  const serverFilter = !!SOURCES[proxySource]?.serverFilter;
+  $("#msCountry")._singleSelect = serverFilter;
+  $("#msCountry")._ms?.refresh();
+  $("#msProtocol")._ms?.refresh();
+}
+
+function onFilterChange() {
+  saveUi();
+  if (SOURCES[proxySource]?.serverFilter) {
+    doRefresh(); // filters are applied by the API
+    return;
+  }
+  renderProxies();
+}
 
 // ── Refresh ──────────────────────────────────────────────
 
+let refreshing = false;
+
 async function doRefresh() {
-  $("#btnRefresh").textContent = "\u2026";
+  if (refreshing) return;
+  refreshing = true;
+  $("#btnRefresh").classList.add("spinning");
+  renderSkeleton();
+
   const msg = { action: "fetchProxies", source: proxySource };
-  if (proxySource === "geonode") {
-    msg.geonodeCountry = selectedCountries[0] || "";
-    if (selectedProtocols.length > 0) msg.geonodeProtocols = [...selectedProtocols];
+  if (SOURCES[proxySource]?.serverFilter) {
+    msg.opts = {
+      country: selectedCountries[0] || "",
+      protocols: selectedProtocols.length ? [...selectedProtocols] : undefined,
+    };
   }
-  await send(msg);
+
+  const res = await send(msg);
   await loadState();
-  testResults = {};
+
+  if (res && res.ok === false) {
+    toast(`Fetch failed: ${res.error || "network error"}`, "err");
+  }
+
   populateCountries();
   renderProxies();
-  $("#btnRefresh").textContent = "\u27F3";
+  $("#btnRefresh").classList.remove("spinning");
+  refreshing = false;
 }
 
-$("#btnRefresh").addEventListener("click", doRefresh);
-
-// ── URL Patterns ─────────────────────────────────────────
+// ── URL rules ────────────────────────────────────────────
 
 function renderPatterns() {
   const patterns = state.urlPatterns || [];
@@ -496,62 +501,152 @@ function renderPatterns() {
     list.innerHTML = '<li class="empty">No URL rules yet.</li>';
     return;
   }
-  list.innerHTML = patterns.map((p) => `
+  list.innerHTML = patterns
+    .map(
+      (p) => `
     <li class="pattern-item">
       <code>${escHtml(p)}</code>
-      <button class="pattern-remove" data-pattern="${escAttr(p)}" title="Remove">\u00D7</button>
+      <button class="pattern-remove" data-pattern="${escAttr(p)}" title="Remove">×</button>
     </li>`
-  ).join("");
+    )
+    .join("");
 }
 
-$("#btnAddPattern").addEventListener("click", async () => {
-  const input = $("#inputPattern");
-  const v = input.value.trim();
+function renderModeUI() {
+  const mode = state.proxyMode === "all" ? "all" : "rules";
+  $$("#modeSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+  $("#rulesBlock").classList.toggle("dimmed", mode === "all");
+}
+
+async function addPattern(value) {
+  const v = value.trim();
   if (!v) return;
   const res = await send({ action: "addUrlPattern", pattern: v });
   state.urlPatterns = res.patterns;
-  input.value = "";
   renderPatterns();
-});
+  updateStatus();
+}
 
-$("#inputPattern").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") $("#btnAddPattern").click();
-});
+// ── Event wiring ─────────────────────────────────────────
 
-$("#patternList").addEventListener("click", async (e) => {
-  const btn = e.target.closest(".pattern-remove");
-  if (!btn) return;
-  const res = await send({ action: "removeUrlPattern", pattern: btn.dataset.pattern });
-  state.urlPatterns = res.patterns;
-  renderPatterns();
-});
+function bindEvents() {
+  $$(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $$(".tab").forEach((b) => b.classList.remove("active"));
+      $$(".tab-content").forEach((s) => s.classList.remove("active"));
+      btn.classList.add("active");
+      $(`#tab-${btn.dataset.tab}`).classList.add("active");
+    });
+  });
 
-// ── Clear all favorites ──────────────────────────────────
+  $("#toggleEnabled").addEventListener("change", async (e) => {
+    state = await send({ action: "setEnabled", enabled: e.target.checked });
+    updateStatus();
+  });
 
-$("#btnClearFavs").addEventListener("click", () => {
-  favorites = {};
-  saveFavorites();
-  renderFavorites();
-  renderProxies();
-});
+  handleProxyListClick($("#proxyList"));
+  handleProxyListClick($("#favList"));
 
-// ── Close dropdowns on outside click ─────────────────────
+  $("#btnRefresh").addEventListener("click", doRefresh);
+  $("#btnTestAll").addEventListener("click", runTestAll);
 
-document.addEventListener("click", () => {
-  $$(".multi-select").forEach((ms) => ms.classList.remove("open"));
-});
+  $("#btnStopTest").addEventListener("click", async () => {
+    testAllAbort = true;
+    testAllRunning = false;
+    await send({ action: "abortTest" });
+    resetTestAllUI();
+    renderProxies();
+  });
+
+  let searchTimer;
+  $("#inputSearch").addEventListener("input", (e) => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTerm = e.target.value.trim();
+      renderProxies();
+    }, 150);
+  });
+
+  $$("#modeSeg .seg-btn").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      state = await send({ action: "setProxyMode", mode: btn.dataset.mode });
+      renderModeUI();
+      updateStatus();
+    });
+  });
+
+  $("#btnAddPattern").addEventListener("click", () => {
+    const input = $("#inputPattern");
+    addPattern(input.value);
+    input.value = "";
+  });
+
+  $("#inputPattern").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") $("#btnAddPattern").click();
+  });
+
+  $("#btnAddCurrentSite").addEventListener("click", async () => {
+    try {
+      const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      const host = new URL(tab.url).hostname;
+      if (!host) throw new Error("no host");
+      await addPattern(`*://*.${host.replace(/^www\./, "")}/*`);
+      toast(`Rule added for ${host}`, "ok");
+    } catch (_) {
+      toast("Can't add a rule for this tab", "err");
+    }
+  });
+
+  $("#patternList").addEventListener("click", async (e) => {
+    const btn = e.target.closest(".pattern-remove");
+    if (!btn) return;
+    const res = await send({ action: "removeUrlPattern", pattern: btn.dataset.pattern });
+    state.urlPatterns = res.patterns;
+    renderPatterns();
+    updateStatus();
+  });
+
+  $("#btnClearFavs").addEventListener("click", () => {
+    if (Object.keys(favorites).length === 0) return;
+    favorites = {};
+    saveFavorites();
+    renderFavorites();
+    renderProxies();
+    toast("Favorites cleared", "info");
+  });
+
+  document.addEventListener("click", closeAllDropdowns);
+}
 
 // ── Init ─────────────────────────────────────────────────
 
 (async () => {
-  await loadState();
-  await restoreFilters();
-  await restoreFavorites();
+  await Promise.all([loadState(), restoreUi(), restoreFavorites(), restoreTestResults()]);
+
+  selectedSource.push(proxySource);
+
+  const msSource = $("#msSource");
+  msSource._singleSelect = true;
+  initMultiSelect(msSource, {
+    options: sourceOptions(),
+    selected: selectedSource,
+    onChange: async () => {
+      snapshotFilters();
+      proxySource = selectedSource[0];
+      loadFiltersForSource(proxySource);
+      updateSourceUI();
+      await saveUi();
+      await doRefresh();
+    },
+    placeholder: "Source",
+    required: true,
+  });
 
   initMultiSelect($("#msCountry"), {
     options: [],
     selected: selectedCountries,
-    onChange: () => onFilterChange(),
+    onChange: onFilterChange,
+    placeholder: "All countries",
   });
 
   initMultiSelect($("#msProtocol"), {
@@ -562,17 +657,21 @@ document.addEventListener("click", () => {
       { value: "socks5", label: "SOCKS5" },
     ],
     selected: selectedProtocols,
-    onChange: () => onFilterChange(),
+    onChange: onFilterChange,
+    placeholder: "All protocols",
   });
 
+  bindEvents();
   updateSourceUI();
   updateStatus();
   populateCountries();
   renderPatterns();
+  renderModeUI();
   renderFavorites();
 
-  // If saved source doesn't match what background last fetched — refetch
-  if (proxySource !== (state.proxySource || "proxifly")) {
+  // Refetch if the saved source differs from what background last fetched,
+  // or nothing is cached yet.
+  if (proxySource !== (state.proxySource || "proxifly") || allProxies.length === 0) {
     await doRefresh();
   } else {
     renderProxies();
