@@ -6,16 +6,32 @@
 const IP_PORT_RE = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$/;
 const PROTO_IP_PORT_RE = /^(https?|socks[45]):\/\/(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$/;
 
+// Octet-accurate IPv4. ip/port from remote lists end up inside PAC directive
+// strings (e.g. "PROXY ip:port"), so anything but digits/dots here could
+// smuggle a second directive — validate strictly and drop bad entries.
+const OCTET = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)";
+const IPV4_RE = new RegExp(`^${OCTET}(?:\\.${OCTET}){3}$`);
+const PROTOCOLS = new Set(["http", "https", "socks4", "socks5"]);
+
+function isValidPort(p) {
+  const n = Number(p);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+// Returns a clean proxy object, or null if it can't be safely represented.
 function normalize({ ip, port, protocol, anonymity = "", score = null, country = "??", city = "", source }) {
+  const ipS = String(ip);
+  const portS = String(port);
+  if (!IPV4_RE.test(ipS) || !isValidPort(portS) || !PROTOCOLS.has(protocol)) return null;
   return {
-    proxy: `${ip}:${port}`,
+    proxy: `${ipS}:${portS}`,
     protocol,
-    ip,
-    port: String(port),
-    anonymity,
+    ip: ipS,
+    port: portS,
+    anonymity: typeof anonymity === "string" ? anonymity : "",
     score,
-    country,
-    city,
+    country: /^[A-Za-z]{2}$/.test(country) ? country.toUpperCase() : "??",
+    city: typeof city === "string" ? city : "",
     source,
   };
 }
@@ -37,7 +53,9 @@ function parseIpPortList(text, protocol, source) {
   const out = [];
   for (const line of text.split("\n")) {
     const m = line.trim().match(IP_PORT_RE);
-    if (m) out.push(normalize({ ip: m[1], port: m[2], protocol, source }));
+    if (!m) continue;
+    const n = normalize({ ip: m[1], port: m[2], protocol, source });
+    if (n) out.push(n);
   }
   return out;
 }
@@ -47,7 +65,9 @@ function parseProtoIpPortList(text, source) {
   const out = [];
   for (const line of text.split("\n")) {
     const m = line.trim().match(PROTO_IP_PORT_RE);
-    if (m) out.push(normalize({ protocol: m[1], ip: m[2], port: m[3], source }));
+    if (!m) continue;
+    const n = normalize({ protocol: m[1], ip: m[2], port: m[3], source });
+    if (n) out.push(n);
   }
   return out;
 }
@@ -66,18 +86,20 @@ async function fetchProxifly() {
   const list = await fetchJson(
     "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.json"
   );
-  return list.map((p) =>
-    normalize({
-      ip: p.ip,
-      port: p.port,
-      protocol: p.protocol,
-      anonymity: p.anonymity || "",
-      score: p.score ?? null,
-      country: p.geolocation?.country || "??",
-      city: p.geolocation?.city && p.geolocation.city !== "Unknown" ? p.geolocation.city : "",
-      source: "proxifly",
-    })
-  );
+  return list
+    .map((p) =>
+      normalize({
+        ip: p.ip,
+        port: p.port,
+        protocol: p.protocol,
+        anonymity: p.anonymity || "",
+        score: p.score ?? null,
+        country: p.geolocation?.country || "??",
+        city: p.geolocation?.city && p.geolocation.city !== "Unknown" ? p.geolocation.city : "",
+        source: "proxifly",
+      })
+    )
+    .filter(Boolean);
 }
 
 async function fetchGeonode({ country, protocols } = {}) {
@@ -95,18 +117,17 @@ async function fetchGeonode({ country, protocols } = {}) {
   const out = [];
   for (const p of json.data || []) {
     for (const proto of p.protocols || []) {
-      out.push(
-        normalize({
-          ip: p.ip,
-          port: p.port,
-          protocol: proto,
-          anonymity: p.anonymityLevel || "",
-          score: p.upTime != null ? Math.round(parseFloat(p.upTime)) : null,
-          country: p.country || "??",
-          city: p.city && p.city !== "Unknown" ? p.city : "",
-          source: "geonode",
-        })
-      );
+      const n = normalize({
+        ip: p.ip,
+        port: p.port,
+        protocol: proto,
+        anonymity: p.anonymityLevel || "",
+        score: p.upTime != null ? Math.round(parseFloat(p.upTime)) : null,
+        country: p.country || "??",
+        city: p.city && p.city !== "Unknown" ? p.city : "",
+        source: "geonode",
+      });
+      if (n) out.push(n);
     }
   }
   return out;
@@ -116,18 +137,20 @@ async function fetchProxyScrape() {
   const json = await fetchJson(
     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=displayproxies&format=json&limit=1000"
   );
-  return (json.proxies || []).map((p) =>
-    normalize({
-      ip: p.ip,
-      port: p.port,
-      protocol: p.protocol,
-      anonymity: p.anonymity || "",
-      score: p.uptime != null ? Math.round(p.uptime) : null,
-      country: p.ip_data?.countryCode || "??",
-      city: p.ip_data?.city || "",
-      source: "proxyscrape",
-    })
-  );
+  return (json.proxies || [])
+    .map((p) =>
+      normalize({
+        ip: p.ip,
+        port: p.port,
+        protocol: p.protocol,
+        anonymity: p.anonymity || "",
+        score: p.uptime != null ? Math.round(p.uptime) : null,
+        country: p.ip_data?.countryCode || "??",
+        city: p.ip_data?.city || "",
+        source: "proxyscrape",
+      })
+    )
+    .filter(Boolean);
 }
 
 async function fetchMonosans() {

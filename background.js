@@ -8,29 +8,32 @@ const CYCLE_LIMIT = 120; // max proxies re-tested per background cycle
 const PING_PERIOD_MIN = 1;
 const PING_FAILS_TO_SWITCH = 2;
 const MAX_STORED_RESULTS = 3000;
+const STATUS_STALE_MS = 90000;
 
 // Endpoints used to check candidates. For https:// URLs Chrome hands the PAC
 // script only scheme+host (path/query stripped), so each proxy in a batch is
 // routed by a DISTINCT host — that host set caps the batch size. Hosts are
-// connectivity-check endpoints real pages never embed, so a few seconds of
-// test routing can't hijack user traffic.
+// connectivity-check endpoints real pages never embed, so a check window can't
+// meaningfully hijack user traffic.
 const HTTPS_ENDPOINTS = [
   { host: "connectivitycheck.gstatic.com", url: "https://connectivitycheck.gstatic.com/generate_204", status: 204 },
   { host: "captive.apple.com", url: "https://captive.apple.com/hotspot-detect.html", status: 200 },
   { host: "detectportal.firefox.com", url: "https://detectportal.firefox.com/success.txt", status: 200 },
   { host: "cp.cloudflare.com", url: "https://cp.cloudflare.com/generate_204", status: 204 },
-  { host: "one.one.one.one", url: "https://one.one.one.one/", status: 200 },
   { host: "clients3.google.com", url: "https://clients3.google.com/generate_204", status: 204 },
 ];
 const BATCH_SIZE = HTTPS_ENDPOINTS.length;
 
 // http:// URLs reach the PAC with the full query, so one host serves every
-// slot: ?pxi=<slot> selects the candidate. Measures latency.
+// slot: ?pxi=<slot> selects the candidate. Measures latency. Kept out of
+// HTTPS_ENDPOINTS on purpose: real pages fetch https://www.gstatic.com heavily,
+// and only the http probe (which users never request) should ride candidates.
 const HTTP_CHECK_HOST = "www.gstatic.com";
 const httpCheckUrl = (slot) => `http://${HTTP_CHECK_HOST}/generate_204?pxi=${slot}`;
 
-// Fetched DIRECT during every batch: if it fails and every proxy in the batch
-// failed too, the network itself is down and the batch verdict is discarded.
+// Fetched DIRECT only when a whole batch failed, to tell "network is down" from
+// "these proxies are dead". Steady-state (proxies working) sends none of these,
+// so the user's real IP isn't beaconed on every cycle.
 const CONTROL = { host: "www.msftconnecttest.com", url: "http://www.msftconnecttest.com/connecttest.txt", status: 200 };
 
 const DEFAULT_STATE = {
@@ -46,26 +49,74 @@ const DEFAULT_STATE = {
   bgCheckIntervalMin: 10,
   autoMode: false,
   autoRules: { countries: [], protocols: [], requireHttps: true, maxMs: 0, onlyFavorites: false },
+  blocked: {}, // pKey → ts; never auto-selected
   pingFails: 0,
-  checkStatus: null, // { running, done, total, ok, startedAt, finishedAt, updatedAt }
+  userPinned: false, // user hand-picked the active proxy; auto keeps it unless it dies
+  autoStalled: false, // auto mode wants a proxy but none is usable
 };
 
 const pKey = (p) => `${p.protocol}://${p.proxy || `${p.ip}:${p.port}`}`;
 
+// ip/port flow into PAC directive strings, so validate before they can. Also
+// guards proxies persisted by older versions that predate source-side checks.
+const OCTET = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)";
+const IPV4_RE = new RegExp(`^${OCTET}(?:\\.${OCTET}){3}$`);
+const PROTOCOLS = new Set(["http", "https", "socks4", "socks5"]);
+
+function isValidProxy(p) {
+  if (!p || !PROTOCOLS.has(p.protocol) || !IPV4_RE.test(String(p.ip))) return false;
+  const n = Number(p.port);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
 // ── state helpers ────────────────────────────────────────
 
-async function getState() {
-  const data = await chrome.storage.local.get("state");
-  const st = { ...DEFAULT_STATE, ...data.state };
+function mergeState(raw) {
+  const st = { ...DEFAULT_STATE, ...raw };
   st.autoRules = { ...DEFAULT_STATE.autoRules, ...st.autoRules };
+  st.blocked = st.blocked || {};
   return st;
 }
 
-async function setState(patch) {
-  const cur = await getState();
-  const next = { ...cur, ...patch };
-  await chrome.storage.local.set({ state: next });
-  return next;
+async function getState() {
+  const data = await chrome.storage.local.get("state");
+  return mergeState(data.state);
+}
+
+// Serialized read-modify-write so concurrent handlers/alarms can't clobber each
+// other's fields (last-writer-wins on the whole blob otherwise).
+let stateChain = Promise.resolve();
+
+function setState(patch) {
+  const run = stateChain.then(async () => {
+    const data = await chrome.storage.local.get("state");
+    const next = mergeState({ ...data.state, ...patch });
+    await chrome.storage.local.set({ state: next });
+    return next;
+  });
+  stateChain = run.then(() => {}, () => {});
+  return run;
+}
+
+// checkStatus lives in its own key: it's rewritten at every batch boundary, and
+// keeping it out of the big state blob avoids racing the low-frequency writers
+// (and re-persisting the whole proxy list each time).
+let statusChain = Promise.resolve();
+
+async function getCheckStatus() {
+  const data = await chrome.storage.local.get("checkStatus");
+  return data.checkStatus || null;
+}
+
+function patchCheckStatus(patch) {
+  const run = statusChain.then(async () => {
+    const data = await chrome.storage.local.get("checkStatus");
+    const next = { ...(data.checkStatus || {}), ...patch, updatedAt: Date.now() };
+    await chrome.storage.local.set({ checkStatus: next });
+    return next;
+  });
+  statusChain = run.then(() => {}, () => {});
+  return run;
 }
 
 async function getCheckResults() {
@@ -86,14 +137,9 @@ async function getFavorites() {
   const data = await chrome.storage.local.get("_favorites");
   const out = {};
   for (const p of Object.values(data._favorites || {})) {
-    if (p && p.proxy && p.protocol && p.ip) out[pKey(p)] = p;
+    if (isValidProxy(p)) out[pKey(p)] = p;
   }
   return out;
-}
-
-async function patchCheckStatus(patch) {
-  const cur = (await getState()).checkStatus || {};
-  await setState({ checkStatus: { ...cur, ...patch, updatedAt: Date.now() } });
 }
 
 function broadcast(msg) {
@@ -118,6 +164,7 @@ function pacSchemeFor(protocol) {
   return "PROXY";
 }
 
+// Only ever called with proxies that passed isValidProxy.
 const proxyDirective = (p) => `${pacSchemeFor(p.protocol)} ${p.ip}:${p.port}`;
 
 const PAC_BYPASS =
@@ -171,7 +218,9 @@ function FindProxyForURL(url, host) {
     }
   }
   var hostRoutes = ${JSON.stringify(hostRoutes)};
-  if (Object.prototype.hasOwnProperty.call(hostRoutes, host)) return hostRoutes[host];
+  if (url.lastIndexOf("https://", 0) === 0 && Object.prototype.hasOwnProperty.call(hostRoutes, host)) {
+    return hostRoutes[host];
+  }
   ${PAC_BYPASS}
   ${buildRoutingSnippet(st)}
 }`.trim();
@@ -180,7 +229,7 @@ function FindProxyForURL(url, host) {
 function proxyShouldBeActive(st) {
   return (
     st.enabled &&
-    !!st.activeProxy &&
+    isValidProxy(st.activeProxy) &&
     (st.proxyMode === "all" || st.urlPatterns.length > 0)
   );
 }
@@ -294,7 +343,7 @@ async function runCheckList(list, { quiet = false, bulk = false } = {}) {
   const seen = new Set();
   const queue = [];
   for (const p of list) {
-    if (!p || !p.ip || !p.port || !p.protocol) continue;
+    if (!isValidProxy(p)) continue;
     const k = pKey(p);
     if (!seen.has(k)) {
       seen.add(k);
@@ -335,14 +384,18 @@ async function runCheckList(list, { quiet = false, bulk = false } = {}) {
           scope: "regular",
         });
 
-        const [control, ...rs] = await Promise.all([
-          timedFetch(CONTROL.url, CONTROL.status, run),
-          ...batch.map((p, k) => checkSlot(p, k, run)),
-        ]);
+        const rs = await Promise.all(batch.map((p, k) => checkSlot(p, k, run)));
         if (run.abort) break;
-        if (!control.ok && rs.every((r) => !r.ok)) {
-          netDown = true;
-          break;
+
+        // Only when the whole batch failed do we spend a DIRECT control fetch to
+        // decide whether the network itself is down (and discard the batch).
+        if (rs.every((r) => !r.ok)) {
+          const control = await timedFetch(CONTROL.url, CONTROL.status, run);
+          if (run.abort) break;
+          if (!control.ok) {
+            netDown = true;
+            break;
+          }
         }
 
         const results = await getCheckResults();
@@ -351,9 +404,9 @@ async function runCheckList(list, { quiet = false, bulk = false } = {}) {
           out[pKey(p)] = rs[k];
           done++;
           if (rs[k].ok) okCount++;
-          broadcast({ event: "check:result", key: pKey(p), result: rs[k] });
         });
         await setCheckResults(results);
+        batch.forEach((p, k) => broadcast({ event: "check:result", key: pKey(p), result: rs[k] }));
         if (!quiet) {
           await patchCheckStatus({ done, ok: okCount });
           broadcast({ event: "check:progress", done, total, ok: okCount });
@@ -389,7 +442,9 @@ async function checkCycle() {
   if (st.activeProxy) merged.set(activeKey, st.activeProxy);
 
   let pool = [...merged.values()];
-  if (st.autoMode) pool = pool.filter((p) => matchesAutoRules(p, st.autoRules, favSet));
+  if (st.autoMode) {
+    pool = pool.filter((p) => matchesAutoRules(p, st.autoRules, favSet) && !st.blocked[pKey(p)]);
+  }
   // Keep monitoring the active proxy even if it no longer matches the rules.
   if (st.activeProxy && !pool.some((p) => pKey(p) === activeKey)) pool.unshift(st.activeProxy);
 
@@ -409,8 +464,9 @@ async function checkCycle() {
   });
 
   const res = await runCheckList(pool.slice(0, CYCLE_LIMIT), { bulk: true });
-  if (res.ok && !res.aborted && !res.netDown && (await getState()).autoMode) {
-    await autoPick("cycle");
+  if (res.ok && !res.aborted && !res.netDown) {
+    const fresh = await getState();
+    if (fresh.autoMode && fresh.enabled) await autoPick("cycle");
   }
   return res;
 }
@@ -425,18 +481,27 @@ function matchesAutoRules(p, rules, favSet) {
   return true;
 }
 
+async function setAutoStalled(stalled) {
+  const cur = await getState();
+  if (!!cur.autoStalled === stalled) return;
+  await setState({ autoStalled: stalled });
+  if (stalled) broadcast({ event: "auto:stalled" });
+}
+
 // Pick the fastest usable proxy. The current one is kept unless it is broken
-// ("failover"), stopped matching the rules, or the best candidate is clearly
-// faster — mild stickiness so auto mode doesn't churn between near-equals.
+// ("failover"), the user pinned it, or the best candidate is clearly faster —
+// mild stickiness so auto mode doesn't churn between near-equals.
 async function autoPick(reason) {
   const st = await getState();
-  if (!st.autoMode) return null;
+  if (!st.autoMode || !st.enabled) return null;
   const results = await getCheckResults();
   const favs = await getFavorites();
   const favSet = new Set(Object.keys(favs));
   const rules = st.autoRules;
+  const blocked = st.blocked || {};
 
   const usable = (p) => {
+    if (!isValidProxy(p) || blocked[pKey(p)]) return false;
     const r = results[pKey(p)];
     if (!r?.ok) return false;
     if (rules.requireHttps !== false && !r.httpsOk) return false;
@@ -456,17 +521,22 @@ async function autoPick(reason) {
   const best = pool.find((p) => pKey(p) !== curKey) || null;
 
   if (cur && usable(cur) && reason !== "failover") {
+    await setAutoStalled(false);
+    // A hand-picked proxy is kept until it dies; otherwise only switch for a
+    // clearly faster option.
+    if (st.userPinned) return null;
     const curMs = results[curKey].ms;
     if (!best || curMs <= results[pKey(best)].ms * 1.25 + 100) return null;
   }
   if (!best) {
     // Nothing usable. Keep the current proxy applied (failing visibly beats
     // silently leaking traffic DIRECT) and go look for fresh candidates.
+    await setAutoStalled(true);
     if (reason === "failover" && !queuedBulk) checkCycle();
     return null;
   }
 
-  await setState({ activeProxy: best, pingFails: 0 });
+  await setState({ activeProxy: best, pingFails: 0, userPinned: false, autoStalled: false });
   await applyProxy();
   await updateAllIcons();
   broadcast({ event: "auto:switched", proxy: best, reason });
@@ -481,18 +551,26 @@ async function healthPing() {
   if (!st.autoMode || !st.enabled || !st.activeProxy) return;
   if (currentRun) return; // a running check refreshes results anyway
 
-  const res = await runCheckList([st.activeProxy], { quiet: true });
+  const target = st.activeProxy;
+  const res = await runCheckList([target], { quiet: true });
   if (!res.ok || res.aborted || res.netDown || res.done === 0) return; // no verdict
-  const r = res.results[pKey(st.activeProxy)];
-  const healthy = r?.ok && (st.autoRules.requireHttps === false || r.httpsOk);
+
+  // The check took seconds; re-read state so we don't attribute the verdict to a
+  // proxy the user (or auto mode) has since changed.
+  const fresh = await getState();
+  if (!fresh.autoMode || !fresh.enabled || !fresh.activeProxy) return;
+  if (pKey(fresh.activeProxy) !== pKey(target)) return;
+
+  const r = res.results[pKey(target)];
+  const healthy = r?.ok && (fresh.autoRules.requireHttps === false || r.httpsOk);
 
   if (healthy) {
-    if (st.pingFails) await setState({ pingFails: 0 });
+    if (fresh.pingFails) await setState({ pingFails: 0 });
     return;
   }
-  const fails = (st.pingFails || 0) + 1;
+  const fails = (fresh.pingFails || 0) + 1;
   await setState({ pingFails: fails });
-  broadcast({ event: "ping:fail", fails });
+  broadcast({ event: "ping:fail", fails, proxy: target });
   if (fails >= PING_FAILS_TO_SWITCH) await autoPick("failover");
 }
 
@@ -555,21 +633,26 @@ async function syncAlarm(name, wanted, periodInMinutes, force) {
   }
 }
 
+function cycleWanted(st) {
+  return st.bgCheck || (st.autoMode && st.enabled);
+}
+
 async function syncAlarms(force = false) {
   const st = await getState();
   const interval = Math.max(1, Math.min(60, Number(st.bgCheckIntervalMin) || 10));
   await syncAlarm("refreshProxies", true, REFRESH_PERIOD_MIN, false);
-  await syncAlarm("checkCycle", st.bgCheck || st.autoMode, interval, force);
-  await syncAlarm("healthPing", st.autoMode, PING_PERIOD_MIN, force);
+  await syncAlarm("checkCycle", cycleWanted(st), interval, force);
+  await syncAlarm("healthPing", st.autoMode && st.enabled, PING_PERIOD_MIN, force);
 }
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === "refreshProxies") {
     const st = await getState();
     await fetchProxies(st.proxySource, st.fetchOpts);
-    if ((st.bgCheck || st.autoMode) && !queuedBulk) checkCycle();
+    if (cycleWanted(st) && !queuedBulk) checkCycle();
   } else if (alarm.name === "checkCycle") {
-    if (!queuedBulk) checkCycle();
+    const st = await getState();
+    if (cycleWanted(st) && !queuedBulk) checkCycle();
   } else if (alarm.name === "healthPing") {
     healthPing();
   }
@@ -579,7 +662,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 
 const handlers = {
   async getState() {
-    return getState();
+    const st = await getState();
+    st.checkStatus = await getCheckStatus();
+    return st;
   },
 
   async getCheckResults() {
@@ -592,13 +677,15 @@ const handlers = {
 
   async setEnabled(msg) {
     const st = await setState({ enabled: msg.enabled, pingFails: 0 });
+    await syncAlarms(true);
     await applyProxy();
     await updateAllIcons();
     return st;
   },
 
   async setActiveProxy(msg) {
-    const st = await setState({ activeProxy: msg.proxy, pingFails: 0 });
+    // A manual pick under auto mode is respected (userPinned) until it dies.
+    const st = await setState({ activeProxy: msg.proxy, pingFails: 0, userPinned: true, autoStalled: false });
     if (st.enabled) await applyProxy();
     await updateAllIcons();
     return st;
@@ -646,7 +733,7 @@ const handlers = {
     if (queuedBulk) return { started: false, error: "busy" };
     const list = (msg.proxies || []).slice(0, 300);
     if (!list.length) return { started: false, error: "empty" };
-    runCheckList(list);
+    runCheckList(list, { bulk: true });
     return { started: true, total: list.length };
   },
 
@@ -663,6 +750,16 @@ const handlers = {
         try {
           c.abort();
         } catch (_) {}
+      }
+      return { ok: true };
+    }
+    // No in-memory run (the service worker likely restarted). Clear a stale
+    // "running" status so an open popup un-sticks.
+    if (!queuedBulk) {
+      const cs = await getCheckStatus();
+      if (cs && cs.running) {
+        await patchCheckStatus({ running: false, finishedAt: Date.now() });
+        broadcast({ event: "check:done", aborted: true });
       }
     }
     return { ok: true };
@@ -681,7 +778,7 @@ const handlers = {
 
   async setAutoMode(msg) {
     const on = !!msg.enabled;
-    const patch = { autoMode: on, pingFails: 0 };
+    const patch = { autoMode: on, pingFails: 0, userPinned: false, autoStalled: false };
     if (on) patch.enabled = true; // auto mode implies the main switch
     await setState(patch);
     await syncAlarms(true);
@@ -691,7 +788,9 @@ const handlers = {
       await autoPick("enable"); // instant pick from cached results…
       if (!queuedBulk) checkCycle(); // …then refresh with a real cycle
     }
-    return getState();
+    const st = await getState();
+    st.checkStatus = await getCheckStatus();
+    return st;
   },
 
   async setAutoRules(msg) {
@@ -700,9 +799,39 @@ const handlers = {
     rules.countries = Array.isArray(rules.countries) ? rules.countries : [];
     rules.protocols = Array.isArray(rules.protocols) ? rules.protocols : [];
     rules.maxMs = Number(rules.maxMs) || 0;
-    const st = await setState({ autoRules: rules });
+    // Rules changed → the pin no longer reflects an informed choice.
+    const st = await setState({ autoRules: rules, userPinned: false });
     if (st.autoMode) await autoPick("rules");
-    return getState();
+    const out = await getState();
+    out.checkStatus = await getCheckStatus();
+    return out;
+  },
+
+  async blockProxy(msg) {
+    if (!msg.proxy) return { blocked: {} };
+    const cur = await getState();
+    const blocked = { ...cur.blocked, [pKey(msg.proxy)]: Date.now() };
+    await setState({ blocked });
+    // If the just-blocked proxy is the active one under auto mode, move off it now.
+    if (
+      cur.autoMode &&
+      cur.enabled &&
+      cur.activeProxy &&
+      pKey(cur.activeProxy) === pKey(msg.proxy)
+    ) {
+      await autoPick("failover");
+    }
+    return { blocked };
+  },
+
+  async unblockProxy(msg) {
+    const cur = await getState();
+    const blocked = { ...cur.blocked };
+    delete blocked[pKey(msg.proxy)];
+    await setState({ blocked });
+    // Freshly eligible again — let auto mode reconsider (esp. if it was stalled).
+    if (cur.autoMode && cur.enabled) await autoPick(cur.autoStalled ? "failover" : "rules");
+    return { blocked };
   },
 };
 
@@ -721,14 +850,30 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 // ── lifecycle ────────────────────────────────────────────
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener(async () => {
+  await applyProxy();
   fetchProxies();
   updateAllIcons();
-  syncAlarms();
+  syncAlarms(true);
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await applyProxy();
   await updateAllIcons();
-  syncAlarms();
+  syncAlarms(true);
 });
+
+// Every service-worker boot: no check run can be in flight (currentRun lives in
+// memory), so a stale check PAC left by a killed run must be replaced with the
+// user's normal routing, and a stuck "running" status cleared.
+(async () => {
+  try {
+    const cs = await getCheckStatus();
+    if (cs && cs.running && Date.now() - (cs.updatedAt || 0) > STATUS_STALE_MS) {
+      await patchCheckStatus({ running: false, finishedAt: Date.now() });
+    }
+  } catch (_) {}
+  try {
+    await applyProxy();
+  } catch (_) {}
+})();

@@ -31,6 +31,7 @@ let state = {};
 let allProxies = [];
 let testResults = {}; // pKey → { ok, ms, httpsOk, error, ts }, owned by background
 let favorites = {}; // pKey → proxy object
+let blocked = {}; // pKey → ts; never auto-selected (owned by background state)
 let proxySource = "proxifly";
 let searchTerm = "";
 
@@ -55,6 +56,7 @@ const send = (msg) => new Promise((r) => chrome.runtime.sendMessage(msg, r));
 async function loadState() {
   state = await send({ action: "getState" });
   allProxies = state.proxies || [];
+  blocked = state.blocked || {};
 }
 
 // ── Persistence ──────────────────────────────────────────
@@ -108,7 +110,23 @@ async function restoreFavorites() {
 }
 
 async function loadTestResults() {
-  testResults = (await send({ action: "getCheckResults" })) || {};
+  const fresh = (await send({ action: "getCheckResults" })) || {};
+  // Live check:result events may have arrived during init; let them win.
+  testResults = { ...fresh, ...testResults };
+}
+
+// ── Blocklist ────────────────────────────────────────────
+
+const isBlocked = (p) => !!blocked[pKey(p)];
+
+async function toggleBlock(p) {
+  const action = isBlocked(p) ? "unblockProxy" : "blockProxy";
+  const res = await send({ action, proxy: p });
+  blocked = res.blocked || {};
+  state = await send({ action: "getState" });
+  renderProxies();
+  renderFavorites();
+  updateStatus();
 }
 
 // ── Favorites ────────────────────────────────────────────
@@ -155,8 +173,18 @@ function updateStatus() {
     line.className = "status warn";
     return;
   }
+  if (state.autoMode && state.autoStalled) {
+    line.textContent = "AUTO — no proxy matches conditions, searching…";
+    line.className = "status warn";
+    return;
+  }
   const p = state.activeProxy;
   const scope = state.proxyMode === "all" ? "all sites" : `${state.urlPatterns.length} rule${state.urlPatterns.length > 1 ? "s" : ""}`;
+  if (state.autoMode && state.pingFails > 0) {
+    line.textContent = `AUTO — ${flag(p.country)} ${p.ip}:${p.port} not responding (${state.pingFails}/2)…`;
+    line.className = "status warn";
+    return;
+  }
   line.textContent = `${auto}ON — ${flag(p.country)} ${p.ip}:${p.port} · ${scope}`;
   line.className = "status on";
 }
@@ -188,9 +216,11 @@ function getVisibleProxies() {
     );
   }
 
-  // Working first (HTTPS-clean and fastest on top), then untested (best score
-  // first), then failed.
+  // Blocked to the bottom; then working first (HTTPS-clean and fastest on top),
+  // then untested (best score first), then failed.
   list = list.slice().sort((a, b) => {
+    const aBl = isBlocked(a) ? 1 : 0, bBl = isBlocked(b) ? 1 : 0;
+    if (aBl !== bBl) return aBl - bBl;
     const ra = testResults[pKey(a)], rb = testResults[pKey(b)];
     const aOk = ra?.ok ? 1 : 0, bOk = rb?.ok ? 1 : 0;
     if (aOk !== bOk) return bOk - aOk;
@@ -231,16 +261,19 @@ function sslBadge(tr) {
 function renderCard(p, i, { showSource = false } = {}) {
   const key = pKey(p);
   const sel = state.activeProxy && pKey(state.activeProxy) === key ? "selected" : "";
+  const blk = isBlocked(p);
   const tr = testResults[key];
   const btnClass = tr ? (tr.ok ? `btn-test ok ${speedClass(tr.ms)}` : "btn-test fail") : "btn-test";
   const btnText = tr ? (tr.ok ? `${tr.ms}ms` : "Fail") : "Test";
   const btnTitle = tr && !tr.ok && tr.error ? escAttr(tr.error) : "Test proxy";
   const favClass = isFav(p) ? "btn-fav is-fav" : "btn-fav";
-  const place = p.country + (p.city ? " · " + escHtml(p.city) : "");
+  const blockClass = blk ? "btn-block is-blocked" : "btn-block";
+  const blockTitle = blk ? "Blocked — click to allow auto mode again" : "Block — never auto-select this proxy";
+  const place = escHtml(p.country) + (p.city ? " · " + escHtml(p.city) : "");
   const srcTag = showSource && p.source ? `<span class="src-tag">${escHtml(SOURCES[p.source]?.label || p.source)}</span>` : "";
 
   return `
-  <div class="proxy-card ${sel}" data-idx="${i}">
+  <div class="proxy-card ${sel} ${blk ? "blocked" : ""}" data-idx="${i}">
     <span class="proxy-flag">${flag(p.country)}</span>
     <div class="proxy-info">
       <div class="proxy-addr">
@@ -253,9 +286,11 @@ function renderCard(p, i, { showSource = false } = {}) {
         ${p.score != null ? `<span title="source quality score">▲ ${escHtml(p.score)}</span>` : ""}
         ${anonBadge(p.anonymity)}
         ${sslBadge(tr)}
+        ${blk ? '<span class="badge blocked-badge">🚫 blocked</span>' : ""}
         ${srcTag}
       </div>
     </div>
+    <button class="${blockClass}" data-idx="${i}" title="${blockTitle}">🚫</button>
     <button class="${favClass}" data-idx="${i}" title="Favorite">★</button>
     <button class="${btnClass}" data-idx="${i}" title="${btnTitle}">${btnText}</button>
   </div>`;
@@ -324,7 +359,8 @@ function renderFavorites() {
 }
 
 function renderSkeleton() {
-  $("#proxyList").innerHTML = Array.from({ length: 6 })
+  const list = $("#proxyList");
+  list.innerHTML = Array.from({ length: 6 })
     .map(() => `
       <div class="proxy-card skeleton">
         <span class="sk sk-flag"></span>
@@ -334,6 +370,9 @@ function renderSkeleton() {
         </div>
       </div>`)
     .join("");
+  // Clear the previous mapping so live check:result events don't splice real
+  // cards into the skeletons.
+  list._filtered = [];
 }
 
 // ── List interactions (select / test / fav / copy) ───────
@@ -343,6 +382,7 @@ function handleProxyListClick(listEl) {
     const filtered = listEl._filtered || [];
     const copyBtn = e.target.closest(".btn-copy");
     const favBtn = e.target.closest(".btn-fav");
+    const blockBtn = e.target.closest(".btn-block");
     const testBtn = e.target.closest(".btn-test");
     const card = e.target.closest(".proxy-card");
 
@@ -369,10 +409,24 @@ function handleProxyListClick(listEl) {
       return;
     }
 
+    if (blockBtn) {
+      e.stopPropagation();
+      const proxy = filtered[parseInt(blockBtn.dataset.idx)];
+      if (!proxy) return;
+      const wasBlocked = isBlocked(proxy);
+      await toggleBlock(proxy);
+      toast(wasBlocked ? "Proxy unblocked" : "Proxy blocked — auto mode will skip it", "info");
+      return;
+    }
+
     if (testBtn) {
       e.stopPropagation();
       const proxy = filtered[parseInt(testBtn.dataset.idx)];
       if (!proxy) return;
+      if (checkRunning) {
+        toast("A bulk check is running — try again when it finishes", "info");
+        return;
+      }
       testBtn.textContent = "…";
       testBtn.className = "btn-test testing";
       const result = await send({ action: "checkProxy", proxy });
@@ -388,6 +442,7 @@ function handleProxyListClick(listEl) {
       renderProxies();
       renderFavorites();
       updateStatus();
+      renderAutoTab();
     }
   });
 }
@@ -452,6 +507,7 @@ chrome.runtime.onMessage.addListener((msg) => {
   } else if (msg.event === "check:done") {
     (async () => {
       state = await send({ action: "getState" });
+      blocked = state.blocked || {};
       setCheckUI(false);
       renderProxies();
       renderFavorites();
@@ -463,12 +519,20 @@ chrome.runtime.onMessage.addListener((msg) => {
   } else if (msg.event === "auto:switched") {
     (async () => {
       state = await send({ action: "getState" });
+      blocked = state.blocked || {};
       renderProxies();
       renderFavorites();
       updateStatus();
       renderAutoTab();
       toast(`Auto: switched to ${msg.proxy.ip}:${msg.proxy.port}`, "ok");
     })();
+  } else if (msg.event === "ping:fail") {
+    state.pingFails = msg.fails;
+    updateStatus();
+  } else if (msg.event === "auto:stalled") {
+    state.autoStalled = true;
+    updateStatus();
+    toast("Auto: no proxy matches your conditions", "err");
   }
 });
 

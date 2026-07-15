@@ -451,6 +451,25 @@ h1 {
 .btn-fav:hover { color: var(--warn); transform: scale(1.15); }
 .btn-fav.is-fav { color: var(--warn); }
 
+.btn-block {
+  border: none;
+  background: transparent;
+  font-size: 13px;
+  cursor: pointer;
+  padding: 2px 3px;
+  flex-shrink: 0;
+  filter: grayscale(1) opacity(.35);
+  transition: .2s;
+  line-height: 1;
+}
+.btn-block:hover { filter: grayscale(0) opacity(1); transform: scale(1.15); }
+.btn-block.is-blocked { filter: grayscale(0) opacity(1); }
+
+.badge.blocked-badge { background: rgba(233,69,96,.14); color: var(--accent-hi); text-transform: none; }
+
+.proxy-card.blocked { opacity: .55; }
+.proxy-card.blocked .proxy-addr { text-decoration: line-through; text-decoration-color: var(--text-faint); }
+
 /* ── Skeleton loading ────────────────────── */
 .proxy-card.skeleton { cursor: default; pointer-events: none; }
 .sk {
