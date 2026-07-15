@@ -512,6 +512,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       renderProxies();
       renderFavorites();
       renderCheckStatus();
+      renderAutoCurrent();
       updateStatus();
       if (msg.error) toast(msg.error, "err");
       else if (msg.netDown) toast("Network seems offline — check skipped", "err");
@@ -547,7 +548,22 @@ function renderAutoTab() {
   $("#chkOnlyFavs").checked = !!rules.onlyFavorites;
   $("#selMaxMs").value = String(rules.maxMs || 0);
   $("#autoRulesBlock").classList.toggle("dimmed", !state.autoMode);
+  renderAutoCurrent();
   renderCheckStatus();
+}
+
+// The proxy auto mode currently has applied, with a one-click reject.
+function renderAutoCurrent() {
+  const el = $("#autoCurrent");
+  const p = state.activeProxy;
+  if (!state.autoMode || !p) {
+    el.classList.add("hidden");
+    return;
+  }
+  el.classList.remove("hidden");
+  const tr = testResults[pKey(p)];
+  const speed = tr?.ok ? ` · ${tr.ms}ms ${tr.httpsOk ? "🔒" : "⚠"}` : "";
+  $("#autoCurrentText").textContent = `${flag(p.country)} ${p.ip}:${p.port}${speed}`;
 }
 
 async function sendAutoRules() {
@@ -735,6 +751,21 @@ function bindEvents() {
   $("#btnCheckNow").addEventListener("click", async () => {
     const res = await send({ action: "runCheckNow" });
     if (!res?.started) toast("A check is already running", "err");
+  });
+
+  $("#btnBlockCurrent").addEventListener("click", async () => {
+    const p = state.activeProxy;
+    if (!p) return;
+    // Blocking the active proxy under auto mode makes the background fail over
+    // to the next best (or report stalled); the broadcast refreshes the rest.
+    await send({ action: "blockProxy", proxy: p });
+    state = await send({ action: "getState" });
+    blocked = state.blocked || {};
+    renderProxies();
+    renderFavorites();
+    updateStatus();
+    renderAutoTab();
+    toast("Blocked — switching to another proxy…", "info");
   });
 
   $("#chkRequireHttps").addEventListener("change", sendAutoRules);
