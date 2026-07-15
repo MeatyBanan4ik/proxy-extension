@@ -453,14 +453,18 @@ function handleProxyListClick(listEl) {
 
 let checkRunning = false;
 
-function setCheckUI(running, done = 0, total = 0, ok = 0) {
+function progressText(phase, done, total, ok) {
+  return phase === "verify" ? `SSL ${done}/${total}` : `${done}/${total} · ${ok} alive`;
+}
+
+function setCheckUI(running, done = 0, total = 0, ok = 0, phase = "screen") {
   checkRunning = running;
   $("#btnTestAll").disabled = running;
   $("#btnTestAll").textContent = running ? "Testing…" : "Test All";
   $("#testAllProgress").classList.toggle("hidden", !running);
   if (running && total > 0) {
     $("#progressFill").style.width = `${(done / total) * 100}%`;
-    $("#progressText").textContent = `${done}/${total} (${ok} ok)`;
+    $("#progressText").textContent = progressText(phase, done, total, ok);
   }
 }
 
@@ -473,8 +477,8 @@ async function runTestAll() {
     toast(res?.error === "busy" ? "A check is already running" : "Couldn't start the check", "err");
     return;
   }
-  setCheckUI(true, 0, res.total, 0);
-  renderCheckStatus({ running: true, done: 0, total: res.total, ok: 0 });
+  setCheckUI(true, 0, res.total, 0, "screen");
+  renderCheckStatus({ running: true, phase: "screen", done: 0, total: res.total, ok: 0 });
 }
 
 function checkStatusIsLive(cs) {
@@ -485,12 +489,13 @@ function renderCheckStatus(live) {
   const el = $("#checkStatusLine");
   const cs = live || state.checkStatus;
   if (live?.running || checkStatusIsLive(cs)) {
-    el.textContent = `Checking… ${cs.done || 0}/${cs.total || 0} (${cs.ok || 0} working)`;
+    const label = cs.phase === "verify" ? "Verifying SSL" : "Screening";
+    el.textContent = `${label}… ${cs.done || 0}/${cs.total || 0} (${cs.ok || 0} ${cs.phase === "verify" ? "ok" : "alive"})`;
     return;
   }
   if (cs?.finishedAt) {
     const m = Math.max(0, Math.round((Date.now() - cs.finishedAt) / 60000));
-    el.textContent = `Last check ${m}m ago — ${cs.ok || 0}/${cs.done || 0} working`;
+    el.textContent = `Last check ${m}m ago — ${cs.ok || 0} working`;
     return;
   }
   el.textContent = "No checks yet";
@@ -502,8 +507,8 @@ chrome.runtime.onMessage.addListener((msg) => {
     testResults[msg.key] = msg.result;
     updateCardByKey(msg.key);
   } else if (msg.event === "check:progress") {
-    setCheckUI(true, msg.done, msg.total, msg.ok);
-    renderCheckStatus({ running: true, done: msg.done, total: msg.total, ok: msg.ok });
+    setCheckUI(true, msg.done, msg.total, msg.ok, msg.phase);
+    renderCheckStatus({ running: true, phase: msg.phase, done: msg.done, total: msg.total, ok: msg.ok });
   } else if (msg.event === "check:done") {
     (async () => {
       state = await send({ action: "getState" });
@@ -906,7 +911,7 @@ function bindEvents() {
   // A background check may already be running — restore the progress UI.
   if (checkStatusIsLive(state.checkStatus)) {
     const cs = state.checkStatus;
-    setCheckUI(true, cs.done || 0, cs.total || 0, cs.ok || 0);
+    setCheckUI(true, cs.done || 0, cs.total || 0, cs.ok || 0, cs.phase);
   }
 
   // Refetch if the saved source differs from what background last fetched,

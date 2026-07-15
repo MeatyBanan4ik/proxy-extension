@@ -4,7 +4,12 @@ import { fetchFromSource } from "./sources.js";
 
 const REFRESH_PERIOD_MIN = 15;
 const CHECK_TIMEOUT_MS = 8000;
-const CYCLE_LIMIT = 120; // max proxies re-tested per background cycle
+// A background cycle screens the whole matching pool over HTTP (phase 1), then
+// only HTTPS-verifies the survivors (phase 2). SCREEN_LIMIT caps one cycle so a
+// pathologically huge list can't overrun the service-worker lifetime; anything
+// above it rotates in over later cycles (least-recently-checked first).
+const SCREEN_LIMIT = 3000;
+const HTTP_SCREEN_BATCH = 80; // phase-1 concurrency (one host, query-param routing)
 const PING_PERIOD_MIN = 1;
 const PING_FAILS_TO_SWITCH = 2;
 const MAX_STORED_RESULTS = 3000;
@@ -199,12 +204,19 @@ function buildPacScript(st) {
 // PAC used while a check batch is in flight: test endpoints route through the
 // candidates, the control host goes DIRECT, everything else keeps the user's
 // normal routing so browsing is not disturbed.
-function buildCheckPac(st, batch) {
+//
+// http probes route by ?pxi=<slot> on one host, so the batch can be large
+// (phase 1). The https cert probe needs a distinct host per candidate, so
+// hostRoutes is only populated for full checks (phase 2 / single test), where
+// the batch is capped at HTTPS_ENDPOINTS.length.
+function buildCheckPac(st, batch, withHttps) {
   const httpRoutes = batch.map(proxyDirective);
   const hostRoutes = {};
-  batch.forEach((p, i) => {
-    hostRoutes[HTTPS_ENDPOINTS[i].host] = proxyDirective(p);
-  });
+  if (withHttps) {
+    batch.forEach((p, i) => {
+      if (i < HTTPS_ENDPOINTS.length) hostRoutes[HTTPS_ENDPOINTS[i].host] = proxyDirective(p);
+    });
+  }
 
   return `
 function FindProxyForURL(url, host) {
@@ -323,6 +335,8 @@ async function timedFetch(url, expectStatus, run) {
   }
 }
 
+// Full check: http latency + https cert validation (needs a distinct host per
+// slot, so slot < HTTPS_ENDPOINTS.length).
 async function checkSlot(p, slot, run) {
   const ep = HTTPS_ENDPOINTS[slot];
   const [h, s] = await Promise.all([
@@ -339,7 +353,54 @@ async function checkSlot(p, slot, run) {
   };
 }
 
-async function runCheckList(list, { quiet = false, bulk = false } = {}) {
+// Phase-1 screen: http reachability only (one host, query-param routing → high
+// concurrency). httpsOk is left false; phase 2 fills it in for survivors.
+async function checkHttpOnly(slot, run) {
+  const h = await timedFetch(httpCheckUrl(slot), 204, run);
+  return {
+    ok: h.ok,
+    httpsOk: false,
+    ms: h.ms,
+    error: h.ok ? null : h.error,
+    ts: Date.now(),
+    screened: true, // http-only verdict, not yet HTTPS-verified
+  };
+}
+
+// Set the check PAC for a batch and probe every candidate. Returns the per-slot
+// results, or null if the network looks down (whole batch failed AND the DIRECT
+// control host also failed).
+async function probeBatch(batch, run, withHttps) {
+  const st = await getState();
+  await chrome.proxy.settings.set({
+    value: { mode: "pac_script", pacScript: { data: buildCheckPac(st, batch, withHttps) } },
+    scope: "regular",
+  });
+  const rs = await Promise.all(
+    batch.map((p, k) => (withHttps ? checkSlot(p, k, run) : checkHttpOnly(k, run)))
+  );
+  if (run.abort) return { rs, netDown: false };
+  if (rs.every((r) => !r.ok)) {
+    const control = await timedFetch(CONTROL.url, CONTROL.status, run);
+    if (!control.ok) return { rs, netDown: true };
+  }
+  return { rs, netDown: false };
+}
+
+async function persistResults(batch, rs, out) {
+  const results = await getCheckResults();
+  batch.forEach((p, k) => {
+    results[pKey(p)] = rs[k];
+    out[pKey(p)] = rs[k];
+  });
+  await setCheckResults(results);
+  batch.forEach((p, k) => broadcast({ event: "check:result", key: pKey(p), result: rs[k] }));
+}
+
+// screen=false → single full pass (used by the Test button / health ping).
+// screen=true  → phase 1 screens the whole list over http, phase 2 HTTPS-verifies
+//                only the survivors. Lets one cycle cover thousands of proxies.
+async function runCheckList(list, { quiet = false, bulk = false, screen = false } = {}) {
   const seen = new Set();
   const queue = [];
   for (const p of list) {
@@ -363,53 +424,68 @@ async function runCheckList(list, { quiet = false, bulk = false } = {}) {
 
     const run = { abort: false, controllers: new Set() };
     currentRun = run;
-    const total = queue.length;
     const out = {};
-    let done = 0;
     let okCount = 0;
     let netDown = false;
 
+    const report = async (phase, done, total) => {
+      if (quiet) return;
+      await patchCheckStatus({ running: true, phase, done, total, ok: okCount });
+      broadcast({ event: "check:progress", phase, done, total, ok: okCount });
+    };
+
     if (!quiet) {
-      await patchCheckStatus({ running: true, total, done: 0, ok: 0, startedAt: Date.now(), finishedAt: 0 });
-      broadcast({ event: "check:progress", done: 0, total, ok: 0 });
+      await patchCheckStatus({ running: true, phase: screen ? "screen" : "verify", done: 0, total: queue.length, ok: 0, startedAt: Date.now(), finishedAt: 0 });
+      broadcast({ event: "check:progress", phase: screen ? "screen" : "verify", done: 0, total: queue.length, ok: 0 });
     }
 
     try {
-      for (let i = 0; i < queue.length; i += BATCH_SIZE) {
-        if (run.abort) break;
-        const batch = queue.slice(i, i + BATCH_SIZE);
-        const st = await getState();
-        await chrome.proxy.settings.set({
-          value: { mode: "pac_script", pacScript: { data: buildCheckPac(st, batch) } },
-          scope: "regular",
-        });
+      let survivors = queue;
 
-        const rs = await Promise.all(batch.map((p, k) => checkSlot(p, k, run)));
-        if (run.abort) break;
-
-        // Only when the whole batch failed do we spend a DIRECT control fetch to
-        // decide whether the network itself is down (and discard the batch).
-        if (rs.every((r) => !r.ok)) {
-          const control = await timedFetch(CONTROL.url, CONTROL.status, run);
+      if (screen) {
+        // ── Phase 1: http reachability screen of the whole pool ──
+        survivors = [];
+        let done = 0;
+        for (let i = 0; i < queue.length; i += HTTP_SCREEN_BATCH) {
           if (run.abort) break;
-          if (!control.ok) {
+          const batch = queue.slice(i, i + HTTP_SCREEN_BATCH);
+          const { rs, netDown: nd } = await probeBatch(batch, run, false);
+          if (run.abort) break;
+          if (nd) {
             netDown = true;
             break;
           }
+          await persistResults(batch, rs, out);
+          batch.forEach((p, k) => {
+            done++;
+            if (rs[k].ok) {
+              okCount++;
+              survivors.push(p);
+            }
+          });
+          await report("screen", done, queue.length);
         }
+      }
 
-        const results = await getCheckResults();
-        batch.forEach((p, k) => {
-          results[pKey(p)] = rs[k];
-          out[pKey(p)] = rs[k];
-          done++;
-          if (rs[k].ok) okCount++;
-        });
-        await setCheckResults(results);
-        batch.forEach((p, k) => broadcast({ event: "check:result", key: pKey(p), result: rs[k] }));
-        if (!quiet) {
-          await patchCheckStatus({ done, ok: okCount });
-          broadcast({ event: "check:progress", done, total, ok: okCount });
+      // ── Phase 2: full HTTPS check (verifies survivors, or the whole list) ──
+      if (!netDown && !run.abort) {
+        okCount = 0;
+        let done = 0;
+        for (let i = 0; i < survivors.length; i += BATCH_SIZE) {
+          if (run.abort) break;
+          const batch = survivors.slice(i, i + BATCH_SIZE);
+          const { rs, netDown: nd } = await probeBatch(batch, run, true);
+          if (run.abort) break;
+          if (nd) {
+            netDown = true;
+            break;
+          }
+          await persistResults(batch, rs, out);
+          batch.forEach((p, k) => {
+            done++;
+            if (rs[k].ok) okCount++;
+          });
+          await report("verify", done, survivors.length);
         }
       }
     } finally {
@@ -423,13 +499,14 @@ async function runCheckList(list, { quiet = false, bulk = false } = {}) {
         broadcast({ event: "check:done", netDown, aborted });
       }
     }
-    return { ok: true, done, okCount, netDown, aborted: run.abort, results: out };
+    return { ok: true, okCount, netDown, aborted: run.abort, results: out };
   }, bulk);
 }
 
-// Which proxies a background cycle re-tests: active proxy and favorites first,
-// then known-working, then the least recently checked — so big lists rotate
-// through over consecutive cycles instead of re-testing the same head.
+// A background cycle screens the whole matching pool (phase 1) and HTTPS-verifies
+// the survivors (phase 2). Ranking puts active proxy and favorites first, then
+// known-working, then the least recently checked, so if the pool exceeds
+// SCREEN_LIMIT the remainder rotates in over later cycles.
 async function checkCycle() {
   const st = await getState();
   const favs = await getFavorites();
@@ -463,7 +540,10 @@ async function checkCycle() {
     return (b.score || 0) - (a.score || 0);
   });
 
-  const res = await runCheckList(pool.slice(0, CYCLE_LIMIT), { bulk: true });
+  if (pool.length > SCREEN_LIMIT) {
+    console.log(`[proxy-ext] cycle: ${pool.length} match, screening ${SCREEN_LIMIT} this pass (rest rotates in)`);
+  }
+  const res = await runCheckList(pool.slice(0, SCREEN_LIMIT), { bulk: true, screen: true });
   if (res.ok && !res.aborted && !res.netDown) {
     const fresh = await getState();
     if (fresh.autoMode && fresh.enabled) await autoPick("cycle");
@@ -553,7 +633,8 @@ async function healthPing() {
 
   const target = st.activeProxy;
   const res = await runCheckList([target], { quiet: true });
-  if (!res.ok || res.aborted || res.netDown || res.done === 0) return; // no verdict
+  const r = res.results[pKey(target)];
+  if (!res.ok || res.aborted || res.netDown || !r) return; // no verdict
 
   // The check took seconds; re-read state so we don't attribute the verdict to a
   // proxy the user (or auto mode) has since changed.
@@ -561,8 +642,7 @@ async function healthPing() {
   if (!fresh.autoMode || !fresh.enabled || !fresh.activeProxy) return;
   if (pKey(fresh.activeProxy) !== pKey(target)) return;
 
-  const r = res.results[pKey(target)];
-  const healthy = r?.ok && (fresh.autoRules.requireHttps === false || r.httpsOk);
+  const healthy = r.ok && (fresh.autoRules.requireHttps === false || r.httpsOk);
 
   if (healthy) {
     if (fresh.pingFails) await setState({ pingFails: 0 });
@@ -728,12 +808,12 @@ const handlers = {
     return { ok: false, ms: -1, error: res.netDown ? "network offline" : "aborted", ts: Date.now() };
   },
 
-  // Bulk test (Test All). Runs in the background; progress via broadcasts.
+  // Bulk test (Test All). Two-phase, runs in the background; progress via broadcasts.
   async checkProxies(msg) {
     if (queuedBulk) return { started: false, error: "busy" };
-    const list = (msg.proxies || []).slice(0, 300);
+    const list = (msg.proxies || []).slice(0, SCREEN_LIMIT);
     if (!list.length) return { started: false, error: "empty" };
-    runCheckList(list, { bulk: true });
+    runCheckList(list, { bulk: true, screen: true });
     return { started: true, total: list.length };
   },
 
