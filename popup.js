@@ -717,10 +717,11 @@ function registrableDomain(host) {
   return labels.slice(-2).join(".");
 }
 
-// One rule per registrable domain (covers all its subdomains); IPs matched as-is.
+// One rule per registrable domain (covers all its subdomains via the leading/
+// trailing wildcards); IPs matched the same way.
 function hostToPattern(host) {
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return `*://${host}/*`;
-  return `*://*.${registrableDomain(host)}/*`;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return `*${host}*`;
+  return `*${registrableDomain(host)}*`;
 }
 
 async function addFailedDomains() {
