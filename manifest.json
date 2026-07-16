@@ -8,6 +8,7 @@
     "storage",
     "tabs",
     "alarms",
+    "webRequest",
     "clipboardWrite"
   ],
   "host_permissions": [

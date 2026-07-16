@@ -181,7 +181,7 @@ function updateStatus() {
   const p = state.activeProxy;
   const scope = state.proxyMode === "all" ? "all sites" : `${state.urlPatterns.length} rule${state.urlPatterns.length > 1 ? "s" : ""}`;
   if (state.autoMode && state.pingFails > 0) {
-    line.textContent = `AUTO — ${flag(p.country)} ${p.ip}:${p.port} not responding (${state.pingFails}/2)…`;
+    line.textContent = `AUTO — ${flag(p.country)} ${p.ip}:${p.port} not responding, retrying…`;
     line.className = "status warn";
     return;
   }
@@ -702,6 +702,61 @@ async function addPattern(value) {
   updateStatus();
 }
 
+// ── Failed-domain → rule unification ─────────────────────
+
+// Common second-level labels under a 2-letter ccTLD (e.g. co.uk, com.ua), so we
+// keep 3 labels there instead of collapsing to the public suffix.
+const SECOND_LEVEL = new Set(["co", "com", "org", "net", "gov", "edu", "ac", "gob", "go"]);
+
+function registrableDomain(host) {
+  const labels = host.split(".").filter(Boolean);
+  if (labels.length <= 2) return host;
+  const last = labels[labels.length - 1];
+  const sll = labels[labels.length - 2];
+  if (last.length === 2 && SECOND_LEVEL.has(sll)) return labels.slice(-3).join(".");
+  return labels.slice(-2).join(".");
+}
+
+// One rule per registrable domain (covers all its subdomains); IPs matched as-is.
+function hostToPattern(host) {
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) return `*://${host}/*`;
+  return `*://*.${registrableDomain(host)}/*`;
+}
+
+async function addFailedDomains() {
+  let tab;
+  try {
+    [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+  } catch (_) {}
+  if (!tab) {
+    toast("No active tab", "err");
+    return;
+  }
+  const res = await send({ action: "getFailures", tabId: tab.id });
+  const fails = res.failures || [];
+  if (!fails.length) {
+    toast("No failed requests on this page — reload it, then try again", "info");
+    return;
+  }
+
+  const patterns = [...new Set(fails.map((f) => hostToPattern(f.host)))];
+  const existing = new Set(state.urlPatterns || []);
+  const toAdd = patterns.filter((p) => !existing.has(p));
+  if (!toAdd.length) {
+    toast("Those domains are already covered by your rules", "info");
+    return;
+  }
+
+  for (const p of toAdd) {
+    const r = await send({ action: "addUrlPattern", pattern: p });
+    state.urlPatterns = r.patterns;
+  }
+  renderPatterns();
+  updateStatus();
+  const note = state.proxyMode === "all" ? " (switch to “Only URL rules” to use them)" : "";
+  toast(`Added ${toAdd.length} domain${toAdd.length > 1 ? "s" : ""} from failed requests${note}`, "ok");
+}
+
 // ── Event wiring ─────────────────────────────────────────
 
 function bindEvents() {
@@ -815,6 +870,8 @@ function bindEvents() {
       toast("Can't add a rule for this tab", "err");
     }
   });
+
+  $("#btnAddFailed").addEventListener("click", addFailedDomains);
 
   $("#patternList").addEventListener("click", async (e) => {
     const btn = e.target.closest(".pattern-remove");

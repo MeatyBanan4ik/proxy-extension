@@ -10,8 +10,8 @@ const CHECK_TIMEOUT_MS = 8000;
 // above it rotates in over later cycles (least-recently-checked first).
 const SCREEN_LIMIT = 3000;
 const HTTP_SCREEN_BATCH = 80; // phase-1 concurrency (one host, query-param routing)
-const PING_PERIOD_MIN = 1;
-const PING_FAILS_TO_SWITCH = 2;
+const PING_PERIOD_MIN = 0.5; // ~30s (Chrome clamps sub-minute alarms up to ≤60s on older builds)
+const PING_ATTEMPTS = 3; // back-to-back probes of the active proxy before switching
 const MAX_STORED_RESULTS = 3000;
 const STATUS_STALE_MS = 90000;
 
@@ -623,36 +623,101 @@ async function autoPick(reason) {
   return best;
 }
 
-// Ping the active proxy; after PING_FAILS_TO_SWITCH consecutive failures let
-// auto mode replace it. Batches whose DIRECT control fetch also failed are
-// discarded by the engine, so a dead network doesn't count as proxy failures.
+// One probe of the active proxy. Returns "healthy" | "unhealthy" | "skip"
+// ("skip" = network down / aborted / active proxy changed mid-probe → no verdict).
+async function pingAttempt(target, requireHttps) {
+  const res = await runCheckList([target], { quiet: true });
+  if (!res.ok || res.aborted || res.netDown) return "skip";
+  const r = res.results[pKey(target)];
+  if (!r) return "skip";
+
+  // The probe took seconds; bail if the active proxy has since changed so we
+  // don't attribute the verdict to the wrong one.
+  const cur = await getState();
+  if (!cur.autoMode || !cur.enabled || !cur.activeProxy) return "skip";
+  if (pKey(cur.activeProxy) !== pKey(target)) return "skip";
+
+  return r.ok && (requireHttps === false || r.httpsOk) ? "healthy" : "unhealthy";
+}
+
+// Runs on the healthPing alarm (~30-60s). Probes the active proxy; on failure it
+// retries back-to-back up to PING_ATTEMPTS times and, if none succeed, hands off
+// to auto mode to switch immediately. A dead network yields "skip" (no switch).
+let healthPinging = false;
+
 async function healthPing() {
+  if (healthPinging) return;
   const st = await getState();
   if (!st.autoMode || !st.enabled || !st.activeProxy) return;
-  if (currentRun) return; // a running check refreshes results anyway
+  if (currentRun) return; // a running cycle already refreshes results
 
-  const target = st.activeProxy;
-  const res = await runCheckList([target], { quiet: true });
-  const r = res.results[pKey(target)];
-  if (!res.ok || res.aborted || res.netDown || !r) return; // no verdict
+  healthPinging = true;
+  try {
+    const target = st.activeProxy;
+    const requireHttps = st.autoRules.requireHttps !== false;
 
-  // The check took seconds; re-read state so we don't attribute the verdict to a
-  // proxy the user (or auto mode) has since changed.
-  const fresh = await getState();
-  if (!fresh.autoMode || !fresh.enabled || !fresh.activeProxy) return;
-  if (pKey(fresh.activeProxy) !== pKey(target)) return;
+    let failed = 0;
+    for (let i = 0; i < PING_ATTEMPTS; i++) {
+      const verdict = await pingAttempt(target, requireHttps);
+      if (verdict === "skip") return; // no reliable decision this tick
+      if (verdict === "healthy") {
+        if ((await getState()).pingFails) await setState({ pingFails: 0 });
+        return;
+      }
+      failed = i + 1;
+      broadcast({ event: "ping:fail", fails: failed, attempts: PING_ATTEMPTS, proxy: target });
+    }
 
-  const healthy = r.ok && (fresh.autoRules.requireHttps === false || r.httpsOk);
+    // Every attempt failed → replace the proxy now.
+    await setState({ pingFails: failed });
+    await autoPick("failover");
+  } finally {
+    healthPinging = false;
+  }
+}
 
-  if (healthy) {
-    if (fresh.pingFails) await setState({ pingFails: 0 });
+// ── failed-request tracking ──────────────────────────────
+// Records requests that errored out per tab, so the popup can turn the domains
+// that didn't load into proxy rules. In-memory: enough for analyzing a page
+// right after it loads (the SW stays warm under request traffic); resets if the
+// worker is recycled, in which case a reload repopulates it.
+
+const failedByTab = new Map(); // tabId → Map<host, { error, count }>
+
+// Aborted/client-blocked aren't "couldn't reach it" — skip them so ad-blocked
+// trackers and cancelled requests don't become proxy rules.
+const SKIP_ERRORS = new Set([
+  "net::ERR_ABORTED",
+  "net::ERR_BLOCKED_BY_CLIENT",
+  "net::ERR_BLOCKED_BY_ADMINISTRATOR",
+]);
+
+function recordFailure(details) {
+  if (details.tabId < 0 || !/^https?:/i.test(details.url)) return;
+  if (SKIP_ERRORS.has(details.error)) return;
+  let host;
+  try {
+    host = new URL(details.url).hostname;
+  } catch (_) {
     return;
   }
-  const fails = (fresh.pingFails || 0) + 1;
-  await setState({ pingFails: fails });
-  broadcast({ event: "ping:fail", fails, proxy: target });
-  if (fails >= PING_FAILS_TO_SWITCH) await autoPick("failover");
+  if (!host) return;
+  let m = failedByTab.get(details.tabId);
+  if (!m) {
+    m = new Map();
+    failedByTab.set(details.tabId, m);
+  }
+  const cur = m.get(host) || { error: details.error, count: 0 };
+  cur.count++;
+  cur.error = details.error;
+  m.set(host, cur);
 }
+
+try {
+  chrome.webRequest.onErrorOccurred.addListener(recordFailure, { urls: ["<all_urls>"] });
+} catch (_) {}
+
+chrome.tabs.onRemoved.addListener((tabId) => failedByTab.delete(tabId));
 
 // ── dynamic icon ─────────────────────────────────────────
 
@@ -696,6 +761,8 @@ chrome.tabs.onActivated.addListener(async (info) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  // A new main-frame URL starts a fresh page — drop the previous page's failures.
+  if (changeInfo.url) failedByTab.delete(tabId);
   if (changeInfo.url || changeInfo.status === "complete") await updateIcon(tabId, tab.url);
 });
 
@@ -912,6 +979,15 @@ const handlers = {
     // Freshly eligible again — let auto mode reconsider (esp. if it was stalled).
     if (cur.autoMode && cur.enabled) await autoPick(cur.autoStalled ? "failover" : "rules");
     return { blocked };
+  },
+
+  async getFailures(msg) {
+    const m = failedByTab.get(msg.tabId);
+    if (!m) return { failures: [] };
+    const failures = [...m.entries()]
+      .map(([host, v]) => ({ host, error: v.error, count: v.count }))
+      .sort((a, b) => b.count - a.count);
+    return { failures };
   },
 };
 
