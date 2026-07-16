@@ -217,6 +217,28 @@ h1 {
   background: var(--accent);
   color: #fff;
 }
+.ms-option.excluded { background: rgba(120,120,130,.14); }
+.ms-option.excluded:hover { background: rgba(120,120,130,.2); }
+.ms-option.excluded .ms-check {
+  border-color: #b04b4b;
+  background: #b04b4b;
+  color: #fff;
+}
+.ms-clear {
+  display: block;
+  width: 100%;
+  padding: 7px 10px;
+  border: none;
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text-faint);
+  font-size: 11px;
+  text-align: center;
+  cursor: pointer;
+  transition: background .1s, color .1s;
+}
+.ms-clear:hover:not(:disabled) { background: rgba(233,69,96,.1); color: var(--accent); }
+.ms-clear:disabled { opacity: .4; cursor: default; }
 
 /* ── Refresh button ──────────────────────── */
 #btnRefresh {

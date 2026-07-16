@@ -53,7 +53,7 @@ const DEFAULT_STATE = {
   bgCheck: false,
   bgCheckIntervalMin: 10,
   autoMode: false,
-  autoRules: { countries: [], protocols: [], requireHttps: true, maxMs: 0, onlyFavorites: false },
+  autoRules: { countries: [], protocols: [], excludeCountries: [], excludeProtocols: [], requireHttps: true, maxMs: 0, onlyFavorites: false },
   blocked: {}, // pKey → ts; never auto-selected
   pingFails: 0,
   userPinned: false, // user hand-picked the active proxy; auto keeps it unless it dies
@@ -558,6 +558,8 @@ function matchesAutoRules(p, rules, favSet) {
   if (rules.onlyFavorites && !favSet.has(pKey(p))) return false;
   if (rules.countries?.length && !rules.countries.includes(p.country)) return false;
   if (rules.protocols?.length && !rules.protocols.includes(p.protocol)) return false;
+  if (rules.excludeCountries?.length && rules.excludeCountries.includes(p.country)) return false;
+  if (rules.excludeProtocols?.length && rules.excludeProtocols.includes(p.protocol)) return false;
   return true;
 }
 
@@ -945,6 +947,8 @@ const handlers = {
     const rules = { ...cur.autoRules, ...msg.rules };
     rules.countries = Array.isArray(rules.countries) ? rules.countries : [];
     rules.protocols = Array.isArray(rules.protocols) ? rules.protocols : [];
+    rules.excludeCountries = Array.isArray(rules.excludeCountries) ? rules.excludeCountries : [];
+    rules.excludeProtocols = Array.isArray(rules.excludeProtocols) ? rules.excludeProtocols : [];
     rules.maxMs = Number(rules.maxMs) || 0;
     // Rules changed → the pin no longer reflects an informed choice.
     const st = await setState({ autoRules: rules, userPinned: false });

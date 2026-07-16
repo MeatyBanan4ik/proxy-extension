@@ -42,8 +42,12 @@ const selectedCountries = [];
 const selectedProtocols = [];
 
 // Auto-mode conditions; live references for the Auto tab dropdowns.
+// `*Excluded` hold values the user turned off (tri-state) — proxies matching
+// them are rejected even if the include lists are empty.
 const autoCountries = [];
 const autoProtocols = [];
+const autoCountriesExcluded = [];
+const autoProtocolsExcluded = [];
 
 // Union of countries ever seen per server-filtered source, so narrowing the
 // geonode list to one country doesn't wipe the other options from the picker.
@@ -577,6 +581,8 @@ async function sendAutoRules() {
     rules: {
       countries: [...autoCountries],
       protocols: [...autoProtocols],
+      excludeCountries: [...autoCountriesExcluded],
+      excludeProtocols: [...autoProtocolsExcluded],
       requireHttps: $("#chkRequireHttps").checked,
       onlyFavorites: $("#chkOnlyFavs").checked,
       maxMs: parseInt($("#selMaxMs").value) || 0,
@@ -591,6 +597,7 @@ function populateAutoCountries() {
   const seen = new Set(allProxies.map((p) => p.country));
   Object.values(favorites).forEach((p) => seen.add(p.country));
   autoCountries.forEach((c) => seen.add(c));
+  autoCountriesExcluded.forEach((c) => seen.add(c));
   const options = [...seen].sort().map((cc) => ({ value: cc, label: `${flag(cc)} ${cc}` }));
   $("#msAutoCountry")._ms?.setOptions(options);
 }
@@ -903,6 +910,8 @@ function bindEvents() {
   selectedSource.push(proxySource);
   autoCountries.push(...(state.autoRules?.countries || []));
   autoProtocols.push(...(state.autoRules?.protocols || []));
+  autoCountriesExcluded.push(...(state.autoRules?.excludeCountries || []));
+  autoProtocolsExcluded.push(...(state.autoRules?.excludeProtocols || []));
 
   const msSource = $("#msSource");
   msSource._singleSelect = true;
@@ -945,6 +954,9 @@ function bindEvents() {
   initMultiSelect($("#msAutoCountry"), {
     options: [],
     selected: autoCountries,
+    excluded: autoCountriesExcluded,
+    tristate: true,
+    clearable: true,
     onChange: sendAutoRules,
     placeholder: "All countries",
   });
@@ -952,6 +964,8 @@ function bindEvents() {
   initMultiSelect($("#msAutoProtocol"), {
     options: PROTOCOL_OPTIONS,
     selected: autoProtocols,
+    excluded: autoProtocolsExcluded,
+    tristate: true,
     onChange: sendAutoRules,
     placeholder: "All protocols",
   });
