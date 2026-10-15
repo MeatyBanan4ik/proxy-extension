@@ -4,8 +4,8 @@ import { SOURCES, ALL_SOURCES_ID } from "./sources.js";
 import { initMultiSelect, closeAllDropdowns } from "./multiselect.js";
 import { escHtml, escAttr, setHtml, replaceHtml } from "./lib/html.js";
 import { pKey } from "./lib/proxy.js";
-import { hostToPattern } from "./lib/domains.js";
-import { isDomainRule } from "./lib/pac.js";
+import { groupFailures } from "./lib/domains.js";
+import { isDomainRule, ruleMatches } from "./lib/pac.js";
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -680,7 +680,9 @@ async function addPattern(value) {
 
 // ── Failed-domain → rule unification ─────────────────────
 
-async function addFailedDomains() {
+// Scan the active tab's failed requests and let the user pick which domains
+// become rules — nothing is added without confirmation.
+async function scanFailedDomains() {
   let tab;
   try {
     [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -690,28 +692,55 @@ async function addFailedDomains() {
     return;
   }
   const res = await send({ action: "getFailures", tabId: tab.id });
-  const fails = res.failures || [];
-  if (!fails.length) {
+  if (!res) return;
+  const existing = state.urlPatterns || [];
+  const covered = (host) => existing.some((r) => ruleMatches(r, `https://${host}/`));
+  const groups = groupFailures(res.failures || [], covered);
+  if (!(res.failures || []).length) {
     toast("No failed requests on this page — reload it, then try again", "info");
     return;
   }
-
-  const patterns = [...new Set(fails.map((f) => hostToPattern(f.host)))];
-  const existing = new Set(state.urlPatterns || []);
-  const toAdd = patterns.filter((p) => !existing.has(p));
-  if (!toAdd.length) {
+  if (!groups.length) {
     toast("Those domains are already covered by your rules", "info");
     return;
   }
+  showFailedPanel(groups);
+}
 
-  for (const p of toAdd) {
-    const r = await send({ action: "addUrlPattern", pattern: p });
-    state.urlPatterns = r.patterns;
-  }
+function showFailedPanel(groups) {
+  const panel = $("#failedPanel");
+  setHtml(
+    $("#failedList"),
+    groups
+      .map(
+        (g) => `
+    <label class="failed-item" title="${escAttr(g.errors.join(", "))}">
+      <input type="checkbox" value="${escAttr(g.rule)}" checked />
+      <span class="failed-rule">${escHtml(g.rule)}</span>
+      <span class="failed-meta">${g.count}× · ${escHtml(g.hosts.slice(0, 3).join(", "))}${g.hosts.length > 3 ? "…" : ""}</span>
+    </label>`
+      )
+      .join("")
+  );
+  panel.classList.remove("hidden");
+}
+
+function hideFailedPanel() {
+  $("#failedPanel").classList.add("hidden");
+  setHtml($("#failedList"), "");
+}
+
+async function addSelectedFailed() {
+  const picked = $$("#failedList input:checked").map((i) => i.value);
+  hideFailedPanel();
+  if (!picked.length) return;
+  const r = await send({ action: "addUrlPattern", patterns: picked });
+  if (!r) return;
+  state.urlPatterns = r.patterns;
   renderPatterns();
   updateStatus();
   const note = state.proxyMode === "all" ? " (switch to “Only URL rules” to use them)" : "";
-  toast(`Added ${toAdd.length} domain${toAdd.length > 1 ? "s" : ""} from failed requests${note}`, "ok");
+  toast(`Added ${picked.length} domain${picked.length > 1 ? "s" : ""}${note}`, "ok");
 }
 
 // ── Event wiring ─────────────────────────────────────────
@@ -828,7 +857,9 @@ function bindEvents() {
     }
   });
 
-  $("#btnAddFailed").addEventListener("click", addFailedDomains);
+  $("#btnAddFailed").addEventListener("click", scanFailedDomains);
+  $("#btnFailedAdd").addEventListener("click", addSelectedFailed);
+  $("#btnFailedCancel").addEventListener("click", hideFailedPanel);
 
   $("#patternList").addEventListener("click", async (e) => {
     const btn = e.target.closest(".pattern-remove");

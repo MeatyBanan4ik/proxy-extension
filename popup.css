@@ -586,6 +586,28 @@ h1 {
 }
 .btn-current-site:hover { border-color: var(--accent); color: var(--accent-hi); }
 
+/* ── Failed-domain picker ────────────────── */
+.failed-panel {
+  margin: 8px 0;
+  padding: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border-hi);
+  border-radius: var(--radius);
+}
+.failed-list { max-height: 180px; overflow-y: auto; margin: 6px 0; }
+.failed-item {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 8px;
+  align-items: center;
+  padding: 5px 2px;
+  cursor: pointer;
+}
+.failed-item input { grid-row: span 2; accent-color: var(--accent); }
+.failed-rule { font-family: ui-monospace, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.failed-meta { font-size: 11px; color: var(--text-dim); overflow-wrap: anywhere; }
+.failed-actions { display: flex; justify-content: flex-end; gap: 6px; }
+
 .pattern-list {
   list-style: none;
   display: flex;
@@ -700,6 +722,8 @@ h1 {
 .btn-mini:hover { border-color: var(--accent); color: var(--accent-hi); }
 .btn-mini.danger { border-color: var(--accent); color: var(--accent-hi); }
 .btn-mini.danger:hover { background: var(--accent); color: #fff; }
+.btn-mini.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-mini.primary:hover { background: var(--accent-hi); color: #fff; }
 
 /* Current auto proxy row */
 .auto-current {
