@@ -29,3 +29,52 @@ test("unknown actions get an error response", async () => {
   const bg = await loadBackground();
   assert.deepEqual(await bg.send({ action: "nope" }), { error: "unknown action" });
 });
+
+function mockProxifly(t, entries) {
+  const realFetch = globalThis.fetch;
+  t.after(() => (globalThis.fetch = realFetch));
+  globalThis.fetch = async (url) => {
+    if (String(url).includes("proxifly")) return new Response(JSON.stringify(entries));
+    throw new Error(`unexpected fetch ${url}`);
+  };
+}
+
+const sample = [
+  { ip: "1.1.1.1", port: 80, protocol: "http", geolocation: { country: "US", city: "NYC" }, score: 5 },
+  { ip: "2.2.2.2", port: 1080, protocol: "socks5", geolocation: { country: "DE" }, score: 9 },
+  { ip: "3.3.3.3", port: 3128, protocol: "http", geolocation: { country: "DE" }, score: 1 },
+];
+
+test("fetched proxies go to the compact proxyList key, not into state", async (t) => {
+  mockProxifly(t, sample);
+  const bg = await loadBackground();
+  const res = await bg.send({ action: "fetchProxies", source: "proxifly" });
+  assert.deepEqual(res, { ok: true, count: 3 });
+  assert.equal(bg.store.proxyList.v, 1);
+  assert.equal(bg.store.proxyList.rows.length, 3);
+  assert.equal(bg.store.state.proxies, undefined);
+  const st = await bg.send({ action: "getState" });
+  assert.equal(st.proxies, undefined);
+});
+
+test("getProxies filters and orders on the worker side", async (t) => {
+  mockProxifly(t, sample);
+  const bg = await loadBackground();
+  await bg.send({ action: "fetchProxies", source: "proxifly" });
+  const de = await bg.send({ action: "getProxies", countries: ["DE"], limit: 1 });
+  assert.equal(de.matched, 2);
+  assert.equal(de.total, 3);
+  assert.equal(de.proxies.length, 1);
+  assert.equal(de.proxies[0].ip, "2.2.2.2"); // higher score first among untested
+  assert.deepEqual(de.countries, ["DE", "US"]);
+  const all = await bg.send({ action: "getProxies", countries: ["DE"], serverFiltered: true });
+  assert.equal(all.matched, 3);
+});
+
+test("a pre-2.2 state with an embedded list is migrated on boot", async () => {
+  const legacy = [{ protocol: "http", ip: "4.4.4.4", port: "8080", proxy: "4.4.4.4:8080", country: "FR" }];
+  const bg = await loadBackground({ seed: { state: { enabled: false, proxies: legacy, urlPatterns: ["a"] } } });
+  assert.equal(bg.store.state.proxies, undefined);
+  assert.deepEqual(bg.store.state.urlPatterns, ["a"]);
+  assert.equal(bg.store.proxyList.rows[0][1], "4.4.4.4");
+});

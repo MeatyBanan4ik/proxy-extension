@@ -12,8 +12,8 @@ function event() {
   };
 }
 
-export function createFakeChrome({ levelOfControl = "controllable_by_this_extension", tabs = [] } = {}) {
-  const store = {};
+export function createFakeChrome({ levelOfControl = "controllable_by_this_extension", tabs = [], seed = {} } = {}) {
+  const store = structuredClone(seed);
   const clone = (v) => (v === undefined ? undefined : structuredClone(v));
   const proxyState = { value: { mode: "system" }, levelOfControl, setCalls: 0 };
   const alarms = new Map();

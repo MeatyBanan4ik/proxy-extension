@@ -9,7 +9,8 @@
     "tabs",
     "alarms",
     "webRequest",
-    "clipboardWrite"
+    "clipboardWrite",
+    "unlimitedStorage"
   ],
   "host_permissions": [
     "<all_urls>"

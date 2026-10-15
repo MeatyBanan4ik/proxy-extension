@@ -23,7 +23,8 @@ function flag(cc) {
 // ── State ────────────────────────────────────────────────
 
 let state = {};
-let allProxies = [];
+// Summary of the stored list from the last getProxies reply.
+let listInfo = { total: 0, countries: [], lastFetch: 0 };
 let testResults = {}; // pKey → { ok, ms, httpsOk, error, ts }, owned by background
 let favorites = {}; // pKey → proxy object
 let blocked = {}; // pKey → ts; never auto-selected (owned by background state)
@@ -54,7 +55,6 @@ const send = (msg) => new Promise((r) => chrome.runtime.sendMessage(msg, r));
 
 async function loadState() {
   state = await send({ action: "getState" });
-  allProxies = state.proxies || [];
   blocked = state.blocked || {};
 }
 
@@ -190,50 +190,16 @@ function updateStatus() {
 
 // ── Filtering & sorting ──────────────────────────────────
 
-function getVisibleProxies() {
-  let list = allProxies;
-  const serverFilter = SOURCES[proxySource]?.serverFilter;
-
-  if (!serverFilter) {
-    if (selectedCountries.length > 0) {
-      const s = new Set(selectedCountries);
-      list = list.filter((p) => s.has(p.country));
-    }
-    if (selectedProtocols.length > 0) {
-      const s = new Set(selectedProtocols);
-      list = list.filter((p) => s.has(p.protocol));
-    }
-  }
-
-  if (searchTerm) {
-    const q = searchTerm.toLowerCase();
-    list = list.filter(
-      (p) =>
-        p.proxy.includes(q) ||
-        p.country.toLowerCase().includes(q) ||
-        (p.city && p.city.toLowerCase().includes(q))
-    );
-  }
-
-  // Blocked to the bottom; then working first (HTTPS-clean and fastest on top),
-  // then untested (best score first), then failed.
-  list = list.slice().sort((a, b) => {
-    const aBl = isBlocked(a) ? 1 : 0, bBl = isBlocked(b) ? 1 : 0;
-    if (aBl !== bBl) return aBl - bBl;
-    const ra = testResults[pKey(a)], rb = testResults[pKey(b)];
-    const aOk = ra?.ok ? 1 : 0, bOk = rb?.ok ? 1 : 0;
-    if (aOk !== bOk) return bOk - aOk;
-    if (aOk && bOk) {
-      const aS = ra.httpsOk ? 1 : 0, bS = rb.httpsOk ? 1 : 0;
-      if (aS !== bS) return bS - aS;
-      return (ra.ms || 9999) - (rb.ms || 9999);
-    }
-    const aT = ra ? 1 : 0, bT = rb ? 1 : 0;
-    if (aT !== bT) return aT - bT;
-    return (b.score || 0) - (a.score || 0);
-  });
-
-  return { visible: list.slice(0, LIST_LIMIT), matched: list.length };
+// The service worker owns the list; ask it for the filtered, ordered slice.
+function listQuery(limit = LIST_LIMIT) {
+  return {
+    action: "getProxies",
+    serverFiltered: !!SOURCES[proxySource]?.serverFilter,
+    countries: [...selectedCountries],
+    protocols: [...selectedProtocols],
+    search: searchTerm,
+    limit,
+  };
 }
 
 // ── Proxy card (shared by list & favorites) ──────────────
@@ -313,12 +279,21 @@ function updateCardByKey(key) {
 
 // ── Render lists ─────────────────────────────────────────
 
-function renderProxies() {
-  const { visible, matched } = getVisibleProxies();
+let renderSeq = 0;
+
+async function renderProxies() {
+  const seq = ++renderSeq;
+  const res = await send(listQuery());
+  if (seq !== renderSeq) return; // a newer render is in flight
+  const visible = res.proxies || [];
+  const matched = res.matched || 0;
+  listInfo = { total: res.total || 0, countries: res.countries || [], lastFetch: res.lastFetch || 0 };
+  populateCountries();
+  populateAutoCountries();
   const showSource = proxySource === ALL_SOURCES_ID;
 
   $("#shownCount").textContent = visible.length + (matched > LIST_LIMIT ? "+" : "");
-  $("#totalCount").textContent = allProxies.length;
+  $("#totalCount").textContent = listInfo.total;
 
   const tested = visible.filter((p) => testResults[pKey(p)]);
   const working = tested.filter((p) => testResults[pKey(p)]?.ok);
@@ -326,8 +301,8 @@ function renderProxies() {
   let sub = "";
   if (tested.length > 0) {
     sub = `· ${working.length} working / ${tested.length} tested`;
-  } else if (state.lastFetch) {
-    sub = `· updated ${Math.max(0, Math.round((Date.now() - state.lastFetch) / 60000))}m ago`;
+  } else if (listInfo.lastFetch) {
+    sub = `· updated ${Math.max(0, Math.round((Date.now() - listInfo.lastFetch) / 60000))}m ago`;
   }
   $("#lastFetch").textContent = sub;
 
@@ -469,7 +444,7 @@ function setCheckUI(running, done = 0, total = 0, ok = 0, phase = "screen") {
 
 async function runTestAll() {
   if (checkRunning) return;
-  const { visible } = getVisibleProxies();
+  const visible = $("#proxyList")._filtered || [];
   if (visible.length === 0) return;
   const res = await send({ action: "checkProxies", proxies: visible });
   if (!res?.started) {
@@ -589,7 +564,7 @@ async function sendAutoRules() {
 }
 
 function populateAutoCountries() {
-  const seen = new Set(allProxies.map((p) => p.country));
+  const seen = new Set(listInfo.countries);
   Object.values(favorites).forEach((p) => seen.add(p.country));
   autoCountries.forEach((c) => seen.add(c));
   autoCountriesExcluded.forEach((c) => seen.add(c));
@@ -607,7 +582,7 @@ function sourceOptions() {
 }
 
 function populateCountries() {
-  const seen = new Set(allProxies.map((p) => p.country));
+  const seen = new Set(listInfo.countries);
 
   // For server-filtered sources keep every country seen so far selectable.
   if (SOURCES[proxySource]?.serverFilter) {
@@ -662,9 +637,7 @@ async function doRefresh() {
     toast(`Fetch failed: ${res.error || "network error"}`, "err");
   }
 
-  populateCountries();
-  populateAutoCountries();
-  renderProxies();
+  await renderProxies();
   $("#btnRefresh").classList.remove("spinning");
   refreshing = false;
 }
@@ -963,9 +936,8 @@ function bindEvents() {
 
   // Refetch if the saved source differs from what background last fetched,
   // or nothing is cached yet.
-  if (proxySource !== (state.proxySource || "proxifly") || allProxies.length === 0) {
+  await renderProxies();
+  if (proxySource !== (state.proxySource || "proxifly") || listInfo.total === 0) {
     await doRefresh();
-  } else {
-    renderProxies();
   }
 })();

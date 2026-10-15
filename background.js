@@ -12,6 +12,7 @@ import {
   tabIsProxied,
 } from "./lib/pac.js";
 import { matchesAutoRules, decideAutoPick } from "./lib/auto.js";
+import { packProxies, unpackProxies, filterProxies, sortForDisplay, countriesOf } from "./lib/proxylist.js";
 
 const REFRESH_PERIOD_MIN = 15;
 const CHECK_TIMEOUT_MS = 8000;
@@ -31,7 +32,6 @@ const DEFAULT_STATE = {
   activeProxy: null,
   proxyMode: "rules", // "rules" — only matching URL patterns | "all" — every site
   urlPatterns: [],
-  proxies: [],
   lastFetch: 0,
   proxySource: "proxifly",
   fetchOpts: {}, // last server-side filter opts (geonode country/protocols)
@@ -57,6 +57,44 @@ function mergeState(raw) {
 async function getState() {
   const data = await chrome.storage.local.get("state");
   return mergeState(data.state);
+}
+
+// ── proxy list ───────────────────────────────────────────
+// Stored compactly under its own key (see lib/proxylist.js) so the small state
+// blob stays cheap to read on every tab event. Unpacked once per worker life.
+
+let proxyCache = null;
+
+async function getProxyList() {
+  if (!proxyCache) {
+    const data = await chrome.storage.local.get("proxyList");
+    proxyCache = unpackProxies(data.proxyList);
+  }
+  return proxyCache;
+}
+
+async function setProxyList(list) {
+  const packed = packProxies(list);
+  await chrome.storage.local.set({ proxyList: packed });
+  proxyCache = unpackProxies(packed);
+}
+
+// Pre-2.2 versions kept the list inside "state" as plain objects. Runs inside
+// the state chain so no concurrent setState can re-persist the old field.
+async function migrateStorage() {
+  const run = stateChain.then(async () => {
+    const raw = (await chrome.storage.local.get("state")).state;
+    if (!raw || !Array.isArray(raw.proxies)) return null;
+    const legacy = raw.proxies;
+    delete raw.proxies;
+    await chrome.storage.local.set({ state: raw });
+    return legacy;
+  });
+  stateChain = run.then(() => {}, () => {});
+  const legacy = await run;
+  if (legacy?.length && !(await chrome.storage.local.get("proxyList")).proxyList) {
+    await setProxyList(legacy);
+  }
 }
 
 // Serialized read-modify-write so concurrent handlers/alarms can't clobber each
@@ -160,7 +198,8 @@ async function fetchProxies(source, opts = {}) {
   const src = source || "proxifly";
   try {
     const proxies = await fetchFromSource(src, opts);
-    await setState({ proxies, lastFetch: Date.now(), proxySource: src, fetchOpts: opts });
+    await setProxyList(proxies);
+    await setState({ lastFetch: Date.now(), proxySource: src, fetchOpts: opts });
     return { ok: true, count: proxies.length };
   } catch (e) {
     console.error("[proxy-ext] fetch error:", e);
@@ -395,7 +434,7 @@ async function checkCycle() {
   const activeKey = st.activeProxy ? pKey(st.activeProxy) : null;
 
   const merged = new Map();
-  for (const p of [...Object.values(favs), ...st.proxies]) merged.set(pKey(p), p);
+  for (const p of [...Object.values(favs), ...(await getProxyList())]) merged.set(pKey(p), p);
   if (st.activeProxy) merged.set(activeKey, st.activeProxy);
 
   let pool = [...merged.values()];
@@ -450,7 +489,7 @@ async function autoPick(reason) {
   const favs = await getFavorites();
 
   const merged = new Map();
-  for (const p of [...Object.values(favs), ...st.proxies]) merged.set(pKey(p), p);
+  for (const p of [...Object.values(favs), ...(await getProxyList())]) merged.set(pKey(p), p);
 
   const decision = decideAutoPick({
     st,
@@ -669,6 +708,27 @@ const handlers = {
     return getCheckResults();
   },
 
+  // The popup's list view: filtered and ordered here so the popup never
+  // receives the whole (possibly 60k+) list.
+  async getProxies(msg) {
+    const [list, st, results] = await Promise.all([getProxyList(), getState(), getCheckResults()]);
+    const filtered = filterProxies(list, {
+      countries: msg.serverFiltered ? [] : msg.countries || [],
+      protocols: msg.serverFiltered ? [] : msg.protocols || [],
+      search: msg.search || "",
+    });
+    const sorted = sortForDisplay(filtered, { results, blocked: st.blocked });
+    const limit = Math.max(1, Math.min(Number(msg.limit) || 200, 1000));
+    return {
+      proxies: sorted.slice(0, limit),
+      matched: sorted.length,
+      total: list.length,
+      countries: countriesOf(list),
+      lastFetch: st.lastFetch,
+      source: st.proxySource,
+    };
+  },
+
   async fetchProxies(msg) {
     return fetchProxies(msg.source, msg.opts || {});
   },
@@ -860,6 +920,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 // ── lifecycle ────────────────────────────────────────────
 
 chrome.runtime.onInstalled.addListener(async () => {
+  await migrateStorage();
   await applyProxy();
   fetchProxies();
   updateAllIcons();
@@ -876,6 +937,11 @@ chrome.runtime.onStartup.addListener(async () => {
 // memory), so a stale check PAC left by a killed run must be replaced with the
 // user's normal routing, and a stuck "running" status cleared.
 (async () => {
+  try {
+    await migrateStorage();
+  } catch (e) {
+    console.error("[proxy-ext] migration failed:", e);
+  }
   try {
     const cs = await getCheckStatus();
     if (cs && cs.running && Date.now() - (cs.updatedAt || 0) > STATUS_STALE_MS) {
