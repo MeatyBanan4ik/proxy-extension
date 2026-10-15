@@ -87,3 +87,21 @@ test("addUrlPattern normalizes input and old rules are migrated on boot", async 
   const res = await bg.send({ action: "addUrlPattern", pattern: "*.Site.io" });
   assert.deepEqual(res.patterns, ["google.com", "example.com", "*://x.org/a/*", "site.io"]);
 });
+
+test("an extension update refetches the saved source instead of resetting it", async (t) => {
+  const urls = [];
+  const realFetch = globalThis.fetch;
+  t.after(() => (globalThis.fetch = realFetch));
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({ data: [{ ip: "5.5.5.5", port: "80", protocols: ["http"], country: "JP" }] }));
+  };
+  const bg = await loadBackground({
+    seed: { state: { proxySource: "geonode", fetchOpts: { country: "JP" } } },
+  });
+  await bg.chrome.runtime.onInstalled.fire({ reason: "update" });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(bg.store.state.proxySource, "geonode");
+  assert.deepEqual(bg.store.state.fetchOpts, { country: "JP" });
+  assert.ok(urls.length && urls.every((u) => u.includes("geonode") && u.includes("country=JP")), urls.join());
+});

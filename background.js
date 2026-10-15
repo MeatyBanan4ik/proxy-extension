@@ -207,8 +207,15 @@ async function canControlProxy() {
 
 // ── fetch proxy list ─────────────────────────────────────
 
-async function fetchProxies(source, opts = {}) {
-  const src = source || "proxifly";
+// Without an explicit source, refetch whatever the user last picked.
+async function fetchProxies(source, opts) {
+  let src = source;
+  if (!src) {
+    const st = await getState();
+    src = st.proxySource || "proxifly";
+    opts = opts ?? st.fetchOpts;
+  }
+  opts = opts || {};
   try {
     const proxies = await fetchFromSource(src, opts);
     await setProxyList(proxies);
@@ -934,7 +941,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 chrome.runtime.onInstalled.addListener(async () => {
   await migrateStorage();
   await applyProxy();
-  fetchProxies();
+  fetchProxies(); // keeps the saved source/filters on update
   updateAllIcons();
   syncAlarms(true);
 });
