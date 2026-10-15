@@ -133,3 +133,14 @@ test("a failed fetch records lastFetchError", async (t) => {
   assert.equal(res.ok, false);
   assert.match(bg.store.state.lastFetchError, /503/);
 });
+
+test("the list refresh alarm only exists while the extension is in use", async () => {
+  const bg = await loadBackground();
+  await bg.chrome.runtime.onStartup.fire();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(bg.alarms.has("refreshProxies"), false);
+  await bg.send({ action: "setEnabled", enabled: true });
+  assert.equal(bg.alarms.has("refreshProxies"), true);
+  await bg.send({ action: "setEnabled", enabled: false });
+  assert.equal(bg.alarms.has("refreshProxies"), false);
+});

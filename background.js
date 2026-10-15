@@ -701,6 +701,12 @@ async function syncAlarm(name, wanted, periodInMinutes, force) {
   }
 }
 
+// Lists are only refreshed in the background while the extension is in use;
+// otherwise the popup refreshes a stale list when it opens.
+function refreshWanted(st) {
+  return !!(st.enabled || st.bgCheck || st.autoMode);
+}
+
 function cycleWanted(st) {
   return st.bgCheck || (st.autoMode && st.enabled);
 }
@@ -708,7 +714,7 @@ function cycleWanted(st) {
 async function syncAlarms(force = false) {
   const st = await getState();
   const interval = Math.max(1, Math.min(60, Number(st.bgCheckIntervalMin) || 10));
-  await syncAlarm("refreshProxies", true, REFRESH_PERIOD_MIN, false);
+  await syncAlarm("refreshProxies", refreshWanted(st), REFRESH_PERIOD_MIN, false);
   await syncAlarm("checkCycle", cycleWanted(st), interval, force);
   await syncAlarm("healthPing", st.autoMode && st.enabled, PING_PERIOD_MIN, force);
 }
@@ -716,6 +722,7 @@ async function syncAlarms(force = false) {
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === "refreshProxies") {
     const st = await getState();
+    if (!refreshWanted(st)) return;
     await fetchProxies(st.proxySource, st.fetchOpts);
     if (cycleWanted(st) && !queuedBulk) checkCycle();
   } else if (alarm.name === "checkCycle") {

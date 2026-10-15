@@ -67,3 +67,33 @@ test("every registered source has a label and a fetcher", () => {
     assert.equal(typeof s.fetch, "function", id);
   }
 });
+
+import { LIMITS } from "../sources.js";
+
+test("a hung source times out instead of stalling the refresh", async (t) => {
+  const realFetch = globalThis.fetch;
+  const saved = { ...LIMITS };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+    Object.assign(LIMITS, saved);
+  });
+  LIMITS.timeoutMs = 30;
+  globalThis.fetch = (_url, { signal }) =>
+    new Promise((_, reject) => signal.addEventListener("abort", () => reject(new Error("aborted"))));
+  await assert.rejects(fetchFromSource("monosans"), /timed out/);
+});
+
+test("oversized responses and lists are rejected or capped", async (t) => {
+  const realFetch = globalThis.fetch;
+  const saved = { ...LIMITS };
+  t.after(() => {
+    globalThis.fetch = realFetch;
+    Object.assign(LIMITS, saved);
+  });
+  globalThis.fetch = async () =>
+    new Response("http://1.1.1.1:80\nhttp://1.1.1.2:80\nhttp://1.1.1.3:80\n");
+  LIMITS.maxPerSource = 2;
+  assert.equal((await fetchFromSource("monosans")).length, 2);
+  LIMITS.maxBytes = 10;
+  await assert.rejects(fetchFromSource("monosans"), /too large/);
+});

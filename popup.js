@@ -11,6 +11,9 @@ const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
 
 const LIST_LIMIT = 200;
+// Background refresh only runs while the extension is in use, so the popup
+// refreshes a list older than this when it opens.
+const LIST_STALE_MS = 30 * 60 * 1000;
 
 function flag(cc) {
   if (!cc || cc === "??" || cc.length !== 2) return "🌍";
@@ -1008,9 +1011,10 @@ function bindEvents() {
   }
 
   // Refetch if the saved source differs from what background last fetched,
-  // or nothing is cached yet.
+  // nothing is cached yet, or the list is stale.
   await renderProxies();
-  if (proxySource !== (state.proxySource || "proxifly") || listInfo.total === 0) {
+  const stale = Date.now() - (listInfo.lastFetch || 0) > LIST_STALE_MS;
+  if (proxySource !== (state.proxySource || "proxifly") || listInfo.total === 0 || stale) {
     await doRefresh();
   }
 })();

@@ -27,16 +27,36 @@ export function normalize({ ip, port, protocol, anonymity = "", score = null, co
   };
 }
 
+// Every source is a third-party list without an SLA: bound how long a fetch
+// may take and how much it may return, so one hung or bloated source can't
+// stall the refresh or blow the storage budget. Mutable for tests.
+export const LIMITS = {
+  timeoutMs: 45000, // proxifly's JSON is ~18 MB (2026-10)
+  maxBytes: 30 * 1024 * 1024,
+  maxPerSource: 100000,
+};
+
 async function fetchText(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-  return res.text();
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), LIMITS.timeoutMs);
+  try {
+    const res = await fetch(url, { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
+    const declared = Number(res.headers.get("content-length"));
+    if (declared > LIMITS.maxBytes) throw new Error(`response too large (${declared} bytes) for ${url}`);
+    const text = await res.text();
+    if (text.length > LIMITS.maxBytes) throw new Error(`response too large for ${url}`);
+    return text;
+  } catch (e) {
+    if (ctrl.signal.aborted) throw new Error(`timed out after ${LIMITS.timeoutMs} ms: ${url}`);
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function fetchJson(url) {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-  return res.json();
+  return JSON.parse(await fetchText(url));
 }
 
 // Parse plain "ip:port" lines, one per line.
@@ -214,16 +234,16 @@ export const ALL_SOURCES_ID = "all";
 // Duplicate proxies (same protocol + ip:port) keep the first hit;
 // geo-aware sources are fetched first so their entries win.
 export async function fetchFromSource(id, opts = {}) {
+  const capped = async (sid) => (await SOURCES[sid].fetch(opts)).slice(0, LIMITS.maxPerSource);
   if (id !== ALL_SOURCES_ID) {
-    const src = SOURCES[id];
-    if (!src) throw new Error(`Unknown source: ${id}`);
-    return src.fetch(opts);
+    if (!SOURCES[id]) throw new Error(`Unknown source: ${id}`);
+    return capped(id);
   }
 
   const ids = Object.keys(SOURCES).sort(
     (a, b) => Number(SOURCES[b].geo) - Number(SOURCES[a].geo)
   );
-  const results = await Promise.allSettled(ids.map((sid) => SOURCES[sid].fetch(opts)));
+  const results = await Promise.allSettled(ids.map(capped));
 
   const seen = new Set();
   const merged = [];
