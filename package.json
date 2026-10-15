@@ -6,7 +6,7 @@
   "type": "module",
   "scripts": {
     "lint": "eslint .",
-    "test": "node --test test/",
+    "test": "node --test \"test/*.test.js\"",
     "check": "npm run lint && npm test",
     "zip": "node scripts/zip.mjs"
   },
