@@ -183,10 +183,21 @@ async function applyProxy() {
   if (currentRun) return;
   const st = await getState();
   if (!proxyShouldBeActive(st)) return clearProxy();
+  // Another extension or a policy owns the setting: set() would throw. The
+  // popup reports this via proxyControl in getState.
+  if (!(await canControlProxy())) return;
   await chrome.proxy.settings.set({
     value: { mode: "pac_script", pacScript: { data: buildPacScript(st) } },
     scope: "regular",
   });
+}
+
+async function proxyControlLevel() {
+  try {
+    return (await chrome.proxy.settings.get({})).levelOfControl;
+  } catch (_) {
+    return "unknown";
+  }
 }
 
 async function clearProxy() {
@@ -219,11 +230,11 @@ async function fetchProxies(source, opts) {
   try {
     const proxies = await fetchFromSource(src, opts);
     await setProxyList(proxies);
-    await setState({ lastFetch: Date.now(), proxySource: src, fetchOpts: opts });
+    await setState({ lastFetch: Date.now(), proxySource: src, fetchOpts: opts, lastFetchError: "" });
     return { ok: true, count: proxies.length };
   } catch (e) {
     console.error("[proxy-ext] fetch error:", e);
-    await setState({ proxySource: src, fetchOpts: opts });
+    await setState({ proxySource: src, fetchOpts: opts, lastFetchError: e.message });
     return { ok: false, count: 0, error: e.message };
   }
 }
@@ -717,11 +728,17 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
 
 // ── message handler ──────────────────────────────────────
 
+// State as the popup sees it: plus check progress and who controls the proxy.
+async function popupState(st) {
+  const out = st || (await getState());
+  out.checkStatus = await getCheckStatus();
+  out.proxyControl = await proxyControlLevel();
+  return out;
+}
+
 const handlers = {
   async getState() {
-    const st = await getState();
-    st.checkStatus = await getCheckStatus();
-    return st;
+    return popupState();
   },
 
   async getCheckResults() {
@@ -754,11 +771,11 @@ const handlers = {
   },
 
   async setEnabled(msg) {
-    const st = await setState({ enabled: msg.enabled, pingFails: 0 });
+    await setState({ enabled: msg.enabled, pingFails: 0 });
     await syncAlarms(true);
     await applyProxy();
     await updateAllIcons();
-    return st;
+    return popupState();
   },
 
   async setActiveProxy(msg) {
@@ -766,15 +783,15 @@ const handlers = {
     const st = await setState({ activeProxy: msg.proxy, pingFails: 0, userPinned: true, autoStalled: false });
     if (st.enabled) await applyProxy();
     await updateAllIcons();
-    return st;
+    return popupState();
   },
 
   async setProxyMode(msg) {
     const mode = msg.mode === "all" ? "all" : "rules";
-    const st = await setState({ proxyMode: mode });
+    await setState({ proxyMode: mode });
     await applyProxy();
     await updateAllIcons();
-    return st;
+    return popupState();
   },
 
   async addUrlPattern(msg) {
@@ -850,7 +867,7 @@ const handlers = {
     const st = await setState(patch);
     await syncAlarms(true);
     if (st.bgCheck && !queuedBulk) checkCycle();
-    return st;
+    return popupState();
   },
 
   async setAutoMode(msg) {
@@ -865,9 +882,7 @@ const handlers = {
       await autoPick("enable"); // instant pick from cached results…
       if (!queuedBulk) checkCycle(); // …then refresh with a real cycle
     }
-    const st = await getState();
-    st.checkStatus = await getCheckStatus();
-    return st;
+    return popupState();
   },
 
   async setAutoRules(msg) {
@@ -881,9 +896,7 @@ const handlers = {
     // Rules changed → the pin no longer reflects an informed choice.
     const st = await setState({ autoRules: rules, userPinned: false });
     if (st.autoMode) await autoPick("rules");
-    const out = await getState();
-    out.checkStatus = await getCheckStatus();
-    return out;
+    return popupState();
   },
 
   async blockProxy(msg) {
@@ -926,30 +939,45 @@ const handlers = {
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || !msg.action) return false;
   const handler = handlers[msg.action];
+  // Handler failures are reported as { __error } so the popup can tell them
+  // apart from normal replies that carry their own `error` field.
   if (!handler) {
-    sendResponse({ error: "unknown action" });
+    sendResponse({ __error: `unknown action: ${msg.action}` });
     return false;
   }
   handler(msg)
     .then(sendResponse)
-    .catch((e) => sendResponse({ error: e.message }));
+    .catch((e) => {
+      console.error("[proxy-ext] handler failed:", msg.action, e);
+      sendResponse({ __error: e.message || String(e) });
+    });
   return true;
 });
 
 // ── lifecycle ────────────────────────────────────────────
 
+// Each step is isolated so one failure (e.g. another extension owning the
+// proxy setting) doesn't skip the rest.
+async function safely(label, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    console.error(`[proxy-ext] ${label} failed:`, e);
+  }
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
-  await migrateStorage();
-  await applyProxy();
-  fetchProxies(); // keeps the saved source/filters on update
-  updateAllIcons();
-  syncAlarms(true);
+  await safely("migrate", migrateStorage);
+  await safely("applyProxy", applyProxy);
+  safely("fetchProxies", () => fetchProxies()); // keeps the saved source/filters on update
+  safely("icons", updateAllIcons);
+  safely("alarms", () => syncAlarms(true));
 });
 
 chrome.runtime.onStartup.addListener(async () => {
-  await applyProxy();
-  await updateAllIcons();
-  syncAlarms(true);
+  await safely("applyProxy", applyProxy);
+  await safely("icons", updateAllIcons);
+  safely("alarms", () => syncAlarms(true));
 });
 
 // Every service-worker boot: no check run can be in flight (currentRun lives in

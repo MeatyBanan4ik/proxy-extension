@@ -52,10 +52,31 @@ const countryOptionsCache = {};
 
 // ── Messaging ────────────────────────────────────────────
 
-const send = (msg) => new Promise((r) => chrome.runtime.sendMessage(msg, r));
+// Resolves with the handler's reply, or null after telling the user when the
+// service worker didn't answer or the handler threw.
+async function send(msg) {
+  let res;
+  try {
+    res = await chrome.runtime.sendMessage(msg);
+  } catch (e) {
+    console.error("[proxy-ext] message failed:", msg.action, e);
+    toast("Background is not responding — try reopening the popup", "err");
+    return null;
+  }
+  if (res === undefined) {
+    toast("Background is not responding — try reopening the popup", "err");
+    return null;
+  }
+  if (res && res.__error) {
+    console.error("[proxy-ext]", msg.action, res.__error);
+    toast(`Error: ${res.__error}`, "err");
+    return null;
+  }
+  return res;
+}
 
 async function loadState() {
-  state = await send({ action: "getState" });
+  state = (await send({ action: "getState" })) || state;
   blocked = state.blocked || {};
 }
 
@@ -122,8 +143,9 @@ const isBlocked = (p) => !!blocked[pKey(p)];
 async function toggleBlock(p) {
   const action = isBlocked(p) ? "unblockProxy" : "blockProxy";
   const res = await send({ action, proxy: p });
+  if (!res) return;
   blocked = res.blocked || {};
-  state = await send({ action: "getState" });
+  state = (await send({ action: "getState" })) || state;
   renderProxies();
   renderFavorites();
   updateStatus();
@@ -157,6 +179,22 @@ function updateStatus() {
   const line = $("#statusLine");
   $("#toggleEnabled").checked = !!state.enabled;
   const auto = state.autoMode ? "AUTO · " : "";
+
+  if (state.proxyControl === "controlled_by_other_extensions") {
+    line.textContent = "Another extension controls the proxy — disable it to use this one";
+    line.className = "status err";
+    return;
+  }
+  if (state.proxyControl === "not_controllable") {
+    line.textContent = "Proxy settings are locked by policy";
+    line.className = "status err";
+    return;
+  }
+  if (state.lastFetchError && !state.lastFetch) {
+    line.textContent = `Couldn't load proxies: ${state.lastFetchError}`;
+    line.className = "status err";
+    return;
+  }
 
   if (!state.enabled) {
     line.textContent = "Proxy OFF";
@@ -285,7 +323,7 @@ let renderSeq = 0;
 async function renderProxies() {
   const seq = ++renderSeq;
   const res = await send(listQuery());
-  if (seq !== renderSeq) return; // a newer render is in flight
+  if (seq !== renderSeq || !res) return; // a newer render is in flight, or it failed
   const visible = res.proxies || [];
   const matched = res.matched || 0;
   listInfo = { total: res.total || 0, countries: res.countries || [], lastFetch: res.lastFetch || 0 };
@@ -405,7 +443,7 @@ function handleProxyListClick(listEl) {
       testBtn.textContent = "…";
       testBtn.className = "btn-test testing";
       const result = await send({ action: "checkProxy", proxy });
-      testResults[pKey(proxy)] = result;
+      if (result) testResults[pKey(proxy)] = result;
       updateCardByKey(pKey(proxy));
       return;
     }
@@ -413,7 +451,7 @@ function handleProxyListClick(listEl) {
     if (card && !card.classList.contains("skeleton")) {
       const proxy = filtered[parseInt(card.dataset.idx)];
       if (!proxy) return;
-      state = await send({ action: "setActiveProxy", proxy });
+      state = (await send({ action: "setActiveProxy", proxy })) || state;
       renderProxies();
       renderFavorites();
       updateStatus();
@@ -448,7 +486,8 @@ async function runTestAll() {
   const visible = $("#proxyList")._filtered || [];
   if (visible.length === 0) return;
   const res = await send({ action: "checkProxies", proxies: visible });
-  if (!res?.started) {
+  if (!res) return;
+  if (!res.started) {
     toast(res?.error === "busy" ? "A check is already running" : "Couldn't start the check", "err");
     return;
   }
@@ -486,7 +525,7 @@ chrome.runtime.onMessage.addListener((msg) => {
     renderCheckStatus({ running: true, phase: msg.phase, done: msg.done, total: msg.total, ok: msg.ok });
   } else if (msg.event === "check:done") {
     (async () => {
-      state = await send({ action: "getState" });
+      state = (await send({ action: "getState" })) || state;
       blocked = state.blocked || {};
       setCheckUI(false);
       renderProxies();
@@ -499,7 +538,7 @@ chrome.runtime.onMessage.addListener((msg) => {
     })();
   } else if (msg.event === "auto:switched") {
     (async () => {
-      state = await send({ action: "getState" });
+      state = (await send({ action: "getState" })) || state;
       blocked = state.blocked || {};
       renderProxies();
       renderFavorites();
@@ -547,7 +586,7 @@ function renderAutoCurrent() {
 }
 
 async function sendAutoRules() {
-  state = await send({
+  state = (await send({
     action: "setAutoRules",
     rules: {
       countries: [...autoCountries],
@@ -558,7 +597,7 @@ async function sendAutoRules() {
       onlyFavorites: $("#chkOnlyFavs").checked,
       maxMs: parseInt($("#selMaxMs").value) || 0,
     },
-  });
+  })) || state;
   updateStatus();
   renderProxies();
   renderFavorites();
@@ -673,6 +712,7 @@ async function addPattern(value) {
   const v = value.trim();
   if (!v) return;
   const res = await send({ action: "addUrlPattern", pattern: v });
+  if (!res) return;
   state.urlPatterns = res.patterns;
   renderPatterns();
   updateStatus();
@@ -756,7 +796,7 @@ function bindEvents() {
   });
 
   $("#toggleEnabled").addEventListener("change", async (e) => {
-    state = await send({ action: "setEnabled", enabled: e.target.checked });
+    state = (await send({ action: "setEnabled", enabled: e.target.checked })) || state;
     updateStatus();
   });
 
@@ -770,24 +810,24 @@ function bindEvents() {
   $("#btnStopTest").addEventListener("click", () => send({ action: "abortCheck" }));
 
   $("#toggleBgCheck").addEventListener("change", async (e) => {
-    state = await send({
+    state = (await send({
       action: "setBgCheck",
       enabled: e.target.checked,
       intervalMin: parseInt($("#selInterval").value) || 10,
-    });
+    })) || state;
     renderAutoTab();
   });
 
   $("#selInterval").addEventListener("change", async (e) => {
-    state = await send({
+    state = (await send({
       action: "setBgCheck",
       enabled: $("#toggleBgCheck").checked,
       intervalMin: parseInt(e.target.value) || 10,
-    });
+    })) || state;
   });
 
   $("#toggleAuto").addEventListener("change", async (e) => {
-    state = await send({ action: "setAutoMode", enabled: e.target.checked });
+    state = (await send({ action: "setAutoMode", enabled: e.target.checked })) || state;
     renderAutoTab();
     updateStatus();
     renderProxies();
@@ -796,7 +836,7 @@ function bindEvents() {
 
   $("#btnCheckNow").addEventListener("click", async () => {
     const res = await send({ action: "runCheckNow" });
-    if (!res?.started) toast("A check is already running", "err");
+    if (res && !res.started) toast("A check is already running", "err");
   });
 
   $("#btnBlockCurrent").addEventListener("click", async () => {
@@ -805,7 +845,7 @@ function bindEvents() {
     // Blocking the active proxy under auto mode makes the background fail over
     // to the next best (or report stalled); the broadcast refreshes the rest.
     await send({ action: "blockProxy", proxy: p });
-    state = await send({ action: "getState" });
+    state = (await send({ action: "getState" })) || state;
     blocked = state.blocked || {};
     renderProxies();
     renderFavorites();
@@ -829,7 +869,7 @@ function bindEvents() {
 
   $$("#modeSeg .seg-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      state = await send({ action: "setProxyMode", mode: btn.dataset.mode });
+      state = (await send({ action: "setProxyMode", mode: btn.dataset.mode })) || state;
       renderModeUI();
       updateStatus();
     });
@@ -865,6 +905,7 @@ function bindEvents() {
     const btn = e.target.closest(".pattern-remove");
     if (!btn) return;
     const res = await send({ action: "removeUrlPattern", pattern: btn.dataset.pattern });
+    if (!res) return;
     state.urlPatterns = res.patterns;
     renderPatterns();
     updateStatus();

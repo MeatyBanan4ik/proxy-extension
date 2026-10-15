@@ -64,6 +64,7 @@ h1 {
 .status.on   { color: var(--ok); }
 .status.off  { color: var(--text-faint); }
 .status.warn { color: var(--warn); }
+.status.err  { color: var(--accent-hi); white-space: normal; }
 
 /* ── Toggle switch ───────────────────────── */
 .switch { position: relative; width: 44px; height: 24px; }

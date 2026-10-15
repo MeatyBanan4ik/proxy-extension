@@ -27,7 +27,7 @@ test("enabling with an active proxy in all-sites mode applies a PAC", async () =
 
 test("unknown actions get an error response", async () => {
   const bg = await loadBackground();
-  assert.deepEqual(await bg.send({ action: "nope" }), { error: "unknown action" });
+  assert.deepEqual(await bg.send({ action: "nope" }), { __error: "unknown action: nope" });
 });
 
 function mockProxifly(t, entries) {
@@ -104,4 +104,32 @@ test("an extension update refetches the saved source instead of resetting it", a
   assert.equal(bg.store.state.proxySource, "geonode");
   assert.deepEqual(bg.store.state.fetchOpts, { country: "JP" });
   assert.ok(urls.length && urls.every((u) => u.includes("geonode") && u.includes("country=JP")), urls.join());
+});
+
+test("another extension owning the proxy is reported, not thrown", async () => {
+  const bg = await loadBackground({ levelOfControl: "controlled_by_other_extensions" });
+  await bg.send({ action: "setActiveProxy", proxy: P });
+  await bg.send({ action: "setProxyMode", mode: "all" });
+  const st = await bg.send({ action: "setEnabled", enabled: true });
+  assert.equal(st.__error, undefined);
+  assert.equal(st.proxyControl, "controlled_by_other_extensions");
+  assert.equal(bg.proxyState.setCalls, 0);
+});
+
+test("handler exceptions come back as __error", async () => {
+  const bg = await loadBackground();
+  bg.chrome.storage.local.get = async () => {
+    throw new Error("disk on fire");
+  };
+  assert.deepEqual(await bg.send({ action: "getCheckResults" }), { __error: "disk on fire" });
+});
+
+test("a failed fetch records lastFetchError", async (t) => {
+  const realFetch = globalThis.fetch;
+  t.after(() => (globalThis.fetch = realFetch));
+  globalThis.fetch = async () => new Response("", { status: 503 });
+  const bg = await loadBackground();
+  const res = await bg.send({ action: "fetchProxies", source: "proxifly" });
+  assert.equal(res.ok, false);
+  assert.match(bg.store.state.lastFetchError, /503/);
 });
