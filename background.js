@@ -1,6 +1,17 @@
 // ── Proxy Switcher – Background Service Worker ───────────
 
 import { fetchFromSource } from "./sources.js";
+import { isValidProxy, pKey } from "./lib/proxy.js";
+import {
+  HTTPS_ENDPOINTS,
+  httpCheckUrl,
+  CONTROL,
+  buildPacScript,
+  buildCheckPac,
+  proxyShouldBeActive,
+  tabIsProxied,
+} from "./lib/pac.js";
+import { matchesAutoRules, decideAutoPick } from "./lib/auto.js";
 
 const REFRESH_PERIOD_MIN = 15;
 const CHECK_TIMEOUT_MS = 8000;
@@ -14,32 +25,6 @@ const PING_PERIOD_MIN = 0.5; // ~30s (Chrome clamps sub-minute alarms up to ≤6
 const PING_ATTEMPTS = 3; // back-to-back probes of the active proxy before switching
 const MAX_STORED_RESULTS = 3000;
 const STATUS_STALE_MS = 90000;
-
-// Endpoints used to check candidates. For https:// URLs Chrome hands the PAC
-// script only scheme+host (path/query stripped), so each proxy in a batch is
-// routed by a DISTINCT host — that host set caps the batch size. Hosts are
-// connectivity-check endpoints real pages never embed, so a check window can't
-// meaningfully hijack user traffic.
-const HTTPS_ENDPOINTS = [
-  { host: "connectivitycheck.gstatic.com", url: "https://connectivitycheck.gstatic.com/generate_204", status: 204 },
-  { host: "captive.apple.com", url: "https://captive.apple.com/hotspot-detect.html", status: 200 },
-  { host: "detectportal.firefox.com", url: "https://detectportal.firefox.com/success.txt", status: 200 },
-  { host: "cp.cloudflare.com", url: "https://cp.cloudflare.com/generate_204", status: 204 },
-  { host: "clients3.google.com", url: "https://clients3.google.com/generate_204", status: 204 },
-];
-const BATCH_SIZE = HTTPS_ENDPOINTS.length;
-
-// http:// URLs reach the PAC with the full query, so one host serves every
-// slot: ?pxi=<slot> selects the candidate. Measures latency. Kept out of
-// HTTPS_ENDPOINTS on purpose: real pages fetch https://www.gstatic.com heavily,
-// and only the http probe (which users never request) should ride candidates.
-const HTTP_CHECK_HOST = "www.gstatic.com";
-const httpCheckUrl = (slot) => `http://${HTTP_CHECK_HOST}/generate_204?pxi=${slot}`;
-
-// Fetched DIRECT only when a whole batch failed, to tell "network is down" from
-// "these proxies are dead". Steady-state (proxies working) sends none of these,
-// so the user's real IP isn't beaconed on every cycle.
-const CONTROL = { host: "www.msftconnecttest.com", url: "http://www.msftconnecttest.com/connecttest.txt", status: 200 };
 
 const DEFAULT_STATE = {
   enabled: false,
@@ -59,20 +44,6 @@ const DEFAULT_STATE = {
   userPinned: false, // user hand-picked the active proxy; auto keeps it unless it dies
   autoStalled: false, // auto mode wants a proxy but none is usable
 };
-
-const pKey = (p) => `${p.protocol}://${p.proxy || `${p.ip}:${p.port}`}`;
-
-// ip/port flow into PAC directive strings, so validate before they can. Also
-// guards proxies persisted by older versions that predate source-side checks.
-const OCTET = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)";
-const IPV4_RE = new RegExp(`^${OCTET}(?:\\.${OCTET}){3}$`);
-const PROTOCOLS = new Set(["http", "https", "socks4", "socks5"]);
-
-function isValidProxy(p) {
-  if (!p || !PROTOCOLS.has(p.protocol) || !IPV4_RE.test(String(p.ip))) return false;
-  const n = Number(p.port);
-  return Number.isInteger(n) && n >= 1 && n <= 65535;
-}
 
 // ── state helpers ────────────────────────────────────────
 
@@ -154,97 +125,6 @@ function broadcast(msg) {
 }
 
 // ── PAC script ───────────────────────────────────────────
-
-function globToRegex(pattern) {
-  const escaped = pattern
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*")
-    .replace(/\?/g, ".");
-  return new RegExp("^" + escaped + "$");
-}
-
-function pacSchemeFor(protocol) {
-  if (protocol === "socks4") return "SOCKS";
-  if (protocol === "socks5") return "SOCKS5";
-  return "PROXY";
-}
-
-// Only ever called with proxies that passed isValidProxy.
-const proxyDirective = (p) => `${pacSchemeFor(p.protocol)} ${p.ip}:${p.port}`;
-
-const PAC_BYPASS =
-  'if (isPlainHostName(host) || host === "127.0.0.1" || host === "[::1]") return "DIRECT";';
-
-// The user's normal routing, as PAC statements ending in a return.
-function buildRoutingSnippet(st) {
-  if (!proxyShouldBeActive(st)) return 'return "DIRECT";';
-
-  const proxyReturn = JSON.stringify(proxyDirective(st.activeProxy));
-  if (st.proxyMode === "all") return `return ${proxyReturn};`;
-
-  // JSON.stringify escapes backslashes/quotes so patterns can't break the PAC source.
-  const regexes = st.urlPatterns
-    .map((p) => `new RegExp(${JSON.stringify(globToRegex(p).source)})`)
-    .join(",\n    ");
-
-  return `
-  var patterns = [
-    ${regexes}
-  ];
-  for (var i = 0; i < patterns.length; i++) {
-    if (patterns[i].test(url)) return ${proxyReturn};
-  }
-  return "DIRECT";`;
-}
-
-function buildPacScript(st) {
-  return `function FindProxyForURL(url, host) { ${PAC_BYPASS} ${buildRoutingSnippet(st)} }`;
-}
-
-// PAC used while a check batch is in flight: test endpoints route through the
-// candidates, the control host goes DIRECT, everything else keeps the user's
-// normal routing so browsing is not disturbed.
-//
-// http probes route by ?pxi=<slot> on one host, so the batch can be large
-// (phase 1). The https cert probe needs a distinct host per candidate, so
-// hostRoutes is only populated for full checks (phase 2 / single test), where
-// the batch is capped at HTTPS_ENDPOINTS.length.
-function buildCheckPac(st, batch, withHttps) {
-  const httpRoutes = batch.map(proxyDirective);
-  const hostRoutes = {};
-  if (withHttps) {
-    batch.forEach((p, i) => {
-      if (i < HTTPS_ENDPOINTS.length) hostRoutes[HTTPS_ENDPOINTS[i].host] = proxyDirective(p);
-    });
-  }
-
-  return `
-function FindProxyForURL(url, host) {
-  if (host === ${JSON.stringify(CONTROL.host)}) return "DIRECT";
-  if (host === ${JSON.stringify(HTTP_CHECK_HOST)} && url.lastIndexOf("http://", 0) === 0) {
-    var httpRoutes = ${JSON.stringify(httpRoutes)};
-    var qi = url.indexOf("pxi=");
-    if (qi !== -1) {
-      var n = parseInt(url.substring(qi + 4), 10);
-      if (!isNaN(n) && httpRoutes[n]) return httpRoutes[n];
-    }
-  }
-  var hostRoutes = ${JSON.stringify(hostRoutes)};
-  if (url.lastIndexOf("https://", 0) === 0 && Object.prototype.hasOwnProperty.call(hostRoutes, host)) {
-    return hostRoutes[host];
-  }
-  ${PAC_BYPASS}
-  ${buildRoutingSnippet(st)}
-}`.trim();
-}
-
-function proxyShouldBeActive(st) {
-  return (
-    st.enabled &&
-    isValidProxy(st.activeProxy) &&
-    (st.proxyMode === "all" || st.urlPatterns.length > 0)
-  );
-}
 
 async function applyProxy() {
   // While a check run owns the PAC, leave it alone: every batch re-embeds the
@@ -471,9 +351,9 @@ async function runCheckList(list, { quiet = false, bulk = false, screen = false 
       if (!netDown && !run.abort) {
         okCount = 0;
         let done = 0;
-        for (let i = 0; i < survivors.length; i += BATCH_SIZE) {
+        for (let i = 0; i < survivors.length; i += HTTPS_ENDPOINTS.length) {
           if (run.abort) break;
-          const batch = survivors.slice(i, i + BATCH_SIZE);
+          const batch = survivors.slice(i, i + HTTPS_ENDPOINTS.length);
           const { rs, netDown: nd } = await probeBatch(batch, run, true);
           if (run.abort) break;
           if (nd) {
@@ -553,16 +433,6 @@ async function checkCycle() {
 
 // ── auto mode ────────────────────────────────────────────
 
-function matchesAutoRules(p, rules, favSet) {
-  if (!rules) return true;
-  if (rules.onlyFavorites && !favSet.has(pKey(p))) return false;
-  if (rules.countries?.length && !rules.countries.includes(p.country)) return false;
-  if (rules.protocols?.length && !rules.protocols.includes(p.protocol)) return false;
-  if (rules.excludeCountries?.length && rules.excludeCountries.includes(p.country)) return false;
-  if (rules.excludeProtocols?.length && rules.excludeProtocols.includes(p.protocol)) return false;
-  return true;
-}
-
 async function setAutoStalled(stalled) {
   const cur = await getState();
   if (!!cur.autoStalled === stalled) return;
@@ -578,39 +448,23 @@ async function autoPick(reason) {
   if (!st.autoMode || !st.enabled) return null;
   const results = await getCheckResults();
   const favs = await getFavorites();
-  const favSet = new Set(Object.keys(favs));
-  const rules = st.autoRules;
-  const blocked = st.blocked || {};
-
-  const usable = (p) => {
-    if (!isValidProxy(p) || blocked[pKey(p)]) return false;
-    const r = results[pKey(p)];
-    if (!r?.ok) return false;
-    if (rules.requireHttps !== false && !r.httpsOk) return false;
-    if (rules.maxMs > 0 && r.ms > rules.maxMs) return false;
-    return matchesAutoRules(p, rules, favSet);
-  };
 
   const merged = new Map();
   for (const p of [...Object.values(favs), ...st.proxies]) merged.set(pKey(p), p);
 
-  const pool = [...merged.values()]
-    .filter(usable)
-    .sort((a, b) => results[pKey(a)].ms - results[pKey(b)].ms);
+  const decision = decideAutoPick({
+    st,
+    candidates: [...merged.values()],
+    results,
+    favSet: new Set(Object.keys(favs)),
+    reason,
+  });
 
-  const cur = st.activeProxy;
-  const curKey = cur ? pKey(cur) : null;
-  const best = pool.find((p) => pKey(p) !== curKey) || null;
-
-  if (cur && usable(cur) && reason !== "failover") {
+  if (decision.action === "keep") {
     await setAutoStalled(false);
-    // A hand-picked proxy is kept until it dies; otherwise only switch for a
-    // clearly faster option.
-    if (st.userPinned) return null;
-    const curMs = results[curKey].ms;
-    if (!best || curMs <= results[pKey(best)].ms * 1.25 + 100) return null;
+    return null;
   }
-  if (!best) {
+  if (decision.action === "stall") {
     // Nothing usable. Keep the current proxy applied (failing visibly beats
     // silently leaking traffic DIRECT) and go look for fresh candidates.
     await setAutoStalled(true);
@@ -618,6 +472,7 @@ async function autoPick(reason) {
     return null;
   }
 
+  const best = decision.proxy;
   await setState({ activeProxy: best, pingFails: 0, userPinned: false, autoStalled: false });
   await applyProxy();
   await updateAllIcons();
@@ -722,12 +577,6 @@ try {
 chrome.tabs.onRemoved.addListener((tabId) => failedByTab.delete(tabId));
 
 // ── dynamic icon ─────────────────────────────────────────
-
-function tabIsProxied(st, tabUrl) {
-  if (!tabUrl || !/^https?:/i.test(tabUrl)) return false;
-  if (st.proxyMode === "all") return true;
-  return st.urlPatterns.some((p) => globToRegex(p).test(tabUrl));
-}
 
 async function updateIcon(tabId, tabUrl) {
   const st = await getState();

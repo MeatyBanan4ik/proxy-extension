@@ -1,22 +1,13 @@
 // ── Proxy source registry ────────────────────────────────
+
 // Shared by background.js (fetching) and popup.js (labels/metadata).
 // Every fetcher returns proxies normalized to:
 //   { proxy: "ip:port", protocol, ip, port, anonymity, score, country, city, source }
 
+import { IPV4_RE, PROTOCOLS, isValidPort } from "./lib/proxy.js";
+
 const IP_PORT_RE = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$/;
 const PROTO_IP_PORT_RE = /^(https?|socks[45]):\/\/(\d{1,3}(?:\.\d{1,3}){3}):(\d{2,5})$/;
-
-// Octet-accurate IPv4. ip/port from remote lists end up inside PAC directive
-// strings (e.g. "PROXY ip:port"), so anything but digits/dots here could
-// smuggle a second directive — validate strictly and drop bad entries.
-const OCTET = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)";
-const IPV4_RE = new RegExp(`^${OCTET}(?:\\.${OCTET}){3}$`);
-const PROTOCOLS = new Set(["http", "https", "socks4", "socks5"]);
-
-function isValidPort(p) {
-  const n = Number(p);
-  return Number.isInteger(n) && n >= 1 && n <= 65535;
-}
 
 // Returns a clean proxy object, or null if it can't be safely represented.
 export function normalize({ ip, port, protocol, anonymity = "", score = null, country = "??", city = "", source }) {
