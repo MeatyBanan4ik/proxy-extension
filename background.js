@@ -110,6 +110,17 @@ async function migrateStorage() {
   if (legacy?.length && !(await chrome.storage.local.get("proxyList")).proxyList) {
     await setProxyList(legacy);
   }
+
+  // Pre-2.0 popup keys → _ui.
+  const old = await chrome.storage.local.get(["_ui", "_proxySource", "_filters"]);
+  if ("_proxySource" in old || "_filters" in old) {
+    if (!old._ui) {
+      await chrome.storage.local.set({
+        _ui: { source: old._proxySource || "proxifly", filters: old._filters || {} },
+      });
+    }
+    await chrome.storage.local.remove(["_proxySource", "_filters"]);
+  }
 }
 
 // Serialized read-modify-write so concurrent handlers/alarms can't clobber each
@@ -862,12 +873,29 @@ const handlers = {
   },
 
   // Bulk test (Test All). Two-phase, runs in the background; progress via broadcasts.
+  // Bulk test (Test All). With `filter` (the popup's list query) it tests every
+  // matching proxy, not just the rendered slice. Two-phase, runs in the
+  // background; progress via broadcasts.
   async checkProxies(msg) {
     if (queuedBulk) return { started: false, error: "busy" };
-    const list = (msg.proxies || []).slice(0, SCREEN_LIMIT);
+    let list = msg.proxies || [];
+    if (msg.filter) {
+      const [all, st, results] = await Promise.all([getProxyList(), getState(), getCheckResults()]);
+      const f = msg.filter;
+      list = sortForDisplay(
+        filterProxies(all, {
+          countries: f.serverFiltered ? [] : f.countries || [],
+          protocols: f.serverFiltered ? [] : f.protocols || [],
+          search: f.search || "",
+        }),
+        { results, blocked: st.blocked }
+      );
+    }
+    const matched = list.length;
+    list = list.slice(0, SCREEN_LIMIT);
     if (!list.length) return { started: false, error: "empty" };
     runCheckList(list, { bulk: true, screen: true });
-    return { started: true, total: list.length };
+    return { started: true, total: list.length, matched };
   },
 
   async runCheckNow() {
@@ -958,7 +986,8 @@ const handlers = {
   async unblockProxy(msg) {
     const cur = await getState();
     const blocked = { ...cur.blocked };
-    delete blocked[pKey(msg.proxy)];
+    if (msg.all) for (const k of Object.keys(blocked)) delete blocked[k];
+    else delete blocked[msg.key || pKey(msg.proxy)];
     await setState({ blocked });
     // Freshly eligible again — let auto mode reconsider (esp. if it was stalled).
     if (cur.autoMode && cur.enabled) await autoPick(cur.autoStalled ? "failover" : "rules");

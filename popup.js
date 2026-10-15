@@ -106,14 +106,11 @@ async function saveUi() {
 }
 
 async function restoreUi() {
-  const data = await chrome.storage.local.get(["_ui", "_proxySource", "_filters"]);
+  // Pre-2.0 keys are migrated to _ui by the service worker.
+  const data = await chrome.storage.local.get("_ui");
   if (data._ui) {
     proxySource = data._ui.source || proxySource;
     filters = data._ui.filters || {};
-  } else {
-    // migrate from the pre-2.0 keys
-    if (data._proxySource) proxySource = data._proxySource;
-    if (data._filters) filters = data._filters;
   }
   if (proxySource !== ALL_SOURCES_ID && !SOURCES[proxySource]) proxySource = "proxifly";
   loadFiltersForSource(proxySource);
@@ -151,6 +148,7 @@ async function toggleBlock(p) {
   state = (await send({ action: "getState" })) || state;
   renderProxies();
   renderFavorites();
+  renderBlocked();
   updateStatus();
 }
 
@@ -247,9 +245,9 @@ function listQuery(limit = LIST_LIMIT) {
 // ── Proxy card (shared by list & favorites) ──────────────
 
 function speedClass(ms) {
-  if (ms < 2000) return "ok";
-  if (ms < 5000) return "slow";
-  return "slow";
+  if (ms < 1500) return "fast";
+  if (ms < 4000) return "slow";
+  return "very-slow";
 }
 
 function anonBadge(a) {
@@ -486,14 +484,17 @@ function setCheckUI(running, done = 0, total = 0, ok = 0, phase = "screen") {
 
 async function runTestAll() {
   if (checkRunning) return;
-  const visible = $("#proxyList")._filtered || [];
-  if (visible.length === 0) return;
-  const res = await send({ action: "checkProxies", proxies: visible });
+  // The worker re-runs the same query and tests every match (up to its cap),
+  // not only the rendered slice.
+  const { action: _action, limit: _limit, ...filter } = listQuery();
+  const res = await send({ action: "checkProxies", filter });
   if (!res) return;
   if (!res.started) {
-    toast(res?.error === "busy" ? "A check is already running" : "Couldn't start the check", "err");
+    const why = { busy: "A check is already running", empty: "No proxies match the filters" }[res.error];
+    toast(why || "Couldn't start the check", "err");
     return;
   }
+  if (res.matched > res.total) toast(`Testing the first ${res.total} of ${res.matched} matches`, "info");
   setCheckUI(true, 0, res.total, 0, "screen");
   renderCheckStatus({ running: true, phase: "screen", done: 0, total: res.total, ok: 0 });
 }
@@ -535,6 +536,7 @@ chrome.runtime.onMessage.addListener((msg) => {
       renderFavorites();
       renderCheckStatus();
       renderAutoCurrent();
+      renderBlocked();
       updateStatus();
       if (msg.error) toast(msg.error, "err");
       else if (msg.netDown) toast("Network seems offline — check skipped", "err");
@@ -571,7 +573,41 @@ function renderAutoTab() {
   $("#selMaxMs").value = String(rules.maxMs || 0);
   $("#autoRulesBlock").classList.toggle("dimmed", !state.autoMode);
   renderAutoCurrent();
+  renderBlocked();
   renderCheckStatus();
+}
+
+function renderBlocked() {
+  const keys = Object.keys(blocked).sort((a, b) => blocked[b] - blocked[a]);
+  $("#blockedCount").textContent = keys.length;
+  $("#btnUnblockAll").disabled = keys.length === 0;
+  if (!keys.length) {
+    setHtml($("#blockedList"), '<li class="empty">Nothing blocked.</li>');
+    return;
+  }
+  setHtml(
+    $("#blockedList"),
+    keys
+      .map(
+        (k) => `
+    <li class="pattern-item">
+      <code>${escHtml(k)}</code>
+      <button class="pattern-remove" data-key="${escAttr(k)}" title="Unblock">×</button>
+    </li>`
+      )
+      .join("")
+  );
+}
+
+async function unblock(msg) {
+  const res = await send({ action: "unblockProxy", ...msg });
+  if (!res) return;
+  blocked = res.blocked || {};
+  state = (await send({ action: "getState" })) || state;
+  renderBlocked();
+  renderProxies();
+  renderFavorites();
+  updateStatus();
 }
 
 // The proxy auto mode currently has applied, with a one-click reject.
@@ -900,6 +936,12 @@ function bindEvents() {
     state = (await send({ action: "setProtection", webrtcProtect: on })) || state;
     renderModeUI();
   });
+
+  $("#blockedList").addEventListener("click", (e) => {
+    const btn = e.target.closest(".pattern-remove");
+    if (btn) unblock({ key: btn.dataset.key });
+  });
+  $("#btnUnblockAll").addEventListener("click", () => unblock({ all: true }));
 
   $("#btnAddPattern").addEventListener("click", () => {
     const input = $("#inputPattern");

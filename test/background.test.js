@@ -167,3 +167,30 @@ test("WebRTC protection is skipped without the optional privacy permission", asy
   assert.equal(st.__error, undefined);
   assert.equal(bg.proxyState.value.mode, "pac_script");
 });
+
+test("Test All with a filter checks every match, not just the rendered slice", async (t) => {
+  mockProxifly(t, sample);
+  const bg = await loadBackground();
+  await bg.send({ action: "fetchProxies", source: "proxifly" });
+  const res = await bg.send({ action: "checkProxies", filter: { countries: ["DE"] } });
+  assert.deepEqual(res, { started: true, total: 2, matched: 2 });
+  await bg.send({ action: "abortCheck" });
+});
+
+test("blocked proxies can be unblocked by key or all at once", async () => {
+  const bg = await loadBackground();
+  const Q = { ...P, ip: "10.0.0.9", proxy: "10.0.0.9:8080" };
+  await bg.send({ action: "blockProxy", proxy: P });
+  await bg.send({ action: "blockProxy", proxy: Q });
+  let res = await bg.send({ action: "unblockProxy", key: "http://10.0.0.1:8080" });
+  assert.deepEqual(Object.keys(res.blocked), ["http://10.0.0.9:8080"]);
+  res = await bg.send({ action: "unblockProxy", all: true });
+  assert.deepEqual(res.blocked, {});
+});
+
+test("pre-2.0 popup keys are migrated to _ui and removed", async () => {
+  const bg = await loadBackground({ seed: { _proxySource: "speedx", _filters: { speedx: { countries: [], protocols: ["http"] } } } });
+  assert.deepEqual(bg.store._ui, { source: "speedx", filters: { speedx: { countries: [], protocols: ["http"] } } });
+  assert.equal("_proxySource" in bg.store, false);
+  assert.equal("_filters" in bg.store, false);
+});

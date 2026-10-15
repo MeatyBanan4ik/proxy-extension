@@ -12,6 +12,7 @@
   --accent-hi: #ff5c77;
   --ok: #2fd383;
   --warn: #f0c040;
+  --slow: #ff9a3c;
   --info: #58aeff;
   --purple: #b07ce8;
   --radius: 8px;
@@ -459,6 +460,8 @@ h1 {
 .btn-test:hover { border-color: var(--accent); color: var(--accent-hi); }
 .btn-test.testing { color: var(--warn); border-color: var(--warn); }
 .btn-test.ok   { color: var(--ok); border-color: var(--ok); }
+.btn-test.ok.slow      { color: var(--warn); border-color: var(--warn); }
+.btn-test.ok.very-slow { color: var(--slow); border-color: var(--slow); }
 .btn-test.fail { color: var(--accent-hi); border-color: var(--accent); }
 
 .btn-fav {
