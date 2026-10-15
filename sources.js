@@ -19,7 +19,7 @@ function isValidPort(p) {
 }
 
 // Returns a clean proxy object, or null if it can't be safely represented.
-function normalize({ ip, port, protocol, anonymity = "", score = null, country = "??", city = "", source }) {
+export function normalize({ ip, port, protocol, anonymity = "", score = null, country = "??", city = "", source }) {
   const ipS = String(ip);
   const portS = String(port);
   if (!IPV4_RE.test(ipS) || !isValidPort(portS) || !PROTOCOLS.has(protocol)) return null;
@@ -49,7 +49,7 @@ async function fetchJson(url) {
 }
 
 // Parse plain "ip:port" lines, one per line.
-function parseIpPortList(text, protocol, source) {
+export function parseIpPortList(text, protocol, source) {
   const out = [];
   for (const line of text.split("\n")) {
     const m = line.trim().match(IP_PORT_RE);
@@ -61,7 +61,7 @@ function parseIpPortList(text, protocol, source) {
 }
 
 // Parse "protocol://ip:port" lines.
-function parseProtoIpPortList(text, source) {
+export function parseProtoIpPortList(text, source) {
   const out = [];
   for (const line of text.split("\n")) {
     const m = line.trim().match(PROTO_IP_PORT_RE);
@@ -77,6 +77,9 @@ async function fetchProtocolFiles(files, source) {
   const results = await Promise.allSettled(
     files.map(async ({ url, protocol }) => parseIpPortList(await fetchText(url), protocol, source))
   );
+  // If every file failed, surface the error instead of returning an empty list
+  // that would silently replace the stored one.
+  if (results.every((r) => r.status === "rejected")) throw results[0].reason;
   return results.flatMap((r) => (r.status === "fulfilled" ? r.value : []));
 }
 

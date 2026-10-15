@@ -2,6 +2,7 @@
 
 import { SOURCES, ALL_SOURCES_ID } from "./sources.js";
 import { initMultiSelect, closeAllDropdowns } from "./multiselect.js";
+import { escHtml, escAttr, setHtml, replaceHtml } from "./lib/html.js";
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -15,12 +16,6 @@ function flag(cc) {
   );
 }
 
-function escHtml(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-function escAttr(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-}
 
 // Unique key for a proxy: same ip:port can appear with different protocols.
 const pKey = (p) => `${p.protocol}://${p.proxy}`;
@@ -308,7 +303,7 @@ function updateCardInList(listEl, key) {
   const card = listEl.querySelectorAll(".proxy-card")[idx];
   if (!card) return;
   const showSource = listEl.id === "favList" || proxySource === ALL_SOURCES_ID;
-  card.outerHTML = renderCard(filtered[idx], idx, { showSource });
+  replaceHtml(card, renderCard(filtered[idx], idx, { showSource }));
 }
 
 function updateCardByKey(key) {
@@ -338,12 +333,12 @@ function renderProxies() {
 
   const list = $("#proxyList");
   if (visible.length === 0) {
-    list.innerHTML = '<div class="empty">No proxies found.<br>Try another source or click ⟳ to refresh.</div>';
+    setHtml(list, '<div class="empty">No proxies found.<br>Try another source or click ⟳ to refresh.</div>');
     list._filtered = [];
     return;
   }
 
-  list.innerHTML = visible.map((p, i) => renderCard(p, i, { showSource })).join("");
+  setHtml(list, visible.map((p, i) => renderCard(p, i, { showSource })).join(""));
   list._filtered = visible;
 }
 
@@ -353,18 +348,18 @@ function renderFavorites() {
 
   const list = $("#favList");
   if (favs.length === 0) {
-    list.innerHTML = '<div class="empty">No favorites yet.<br>Star ★ a proxy to keep it here.</div>';
+    setHtml(list, '<div class="empty">No favorites yet.<br>Star ★ a proxy to keep it here.</div>');
     list._filtered = [];
     return;
   }
 
-  list.innerHTML = favs.map((p, i) => renderCard(p, i, { showSource: true })).join("");
+  setHtml(list, favs.map((p, i) => renderCard(p, i, { showSource: true })).join(""));
   list._filtered = favs;
 }
 
 function renderSkeleton() {
   const list = $("#proxyList");
-  list.innerHTML = Array.from({ length: 6 })
+  setHtml(list, Array.from({ length: 6 })
     .map(() => `
       <div class="proxy-card skeleton">
         <span class="sk sk-flag"></span>
@@ -373,7 +368,7 @@ function renderSkeleton() {
           <div class="sk sk-line w80"></div>
         </div>
       </div>`)
-    .join("");
+    .join(""));
   // Clear the previous mapping so live check:result events don't splice real
   // cards into the skeletons.
   list._filtered = [];
@@ -680,10 +675,10 @@ function renderPatterns() {
   const patterns = state.urlPatterns || [];
   const list = $("#patternList");
   if (patterns.length === 0) {
-    list.innerHTML = '<li class="empty">No URL rules yet.</li>';
+    setHtml(list, '<li class="empty">No URL rules yet.</li>');
     return;
   }
-  list.innerHTML = patterns
+  setHtml(list, patterns
     .map(
       (p) => `
     <li class="pattern-item">
@@ -691,7 +686,7 @@ function renderPatterns() {
       <button class="pattern-remove" data-pattern="${escAttr(p)}" title="Remove">×</button>
     </li>`
     )
-    .join("");
+    .join(""));
 }
 
 function renderModeUI() {

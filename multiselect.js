@@ -6,14 +6,10 @@
 // In tristate mode each option cycles neutral → include → exclude → neutral;
 // `selected` holds the included values and `excluded` holds the excluded ones.
 
+import { escHtml, escAttr, setHtml } from "./lib/html.js";
+
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
-function escHtml(s) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-}
-function escAttr(s) {
-  return s.replace(/&/g, "&amp;").replace(/"/g, "&quot;");
-}
 
 export function closeAllDropdowns() {
   $$(".multi-select").forEach((ms) => ms.classList.remove("open"));
@@ -75,7 +71,9 @@ export function initMultiSelect(
       ? allOptions.filter((o) => o.label.toLowerCase().includes(searchTerm.toLowerCase()))
       : allOptions;
 
-    optionsEl.innerHTML = list
+    setHtml(
+      optionsEl,
+      list
       .map((o) => {
         const cls = selected.includes(o.value)
           ? "selected"
@@ -88,7 +86,8 @@ export function initMultiSelect(
           <span class="ms-option-label">${escHtml(o.label)}</span>
         </div>`;
       })
-      .join("");
+      .join("")
+    );
   }
 
   function refresh() {
