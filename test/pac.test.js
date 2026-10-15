@@ -83,3 +83,47 @@ test("check PAC without https leaves the https endpoints on normal routing", () 
   assert.equal(pac(httpCheckUrl(0)), "SOCKS5 10.0.0.2:1080");
   assert.equal(pac(HTTPS_ENDPOINTS[0].url), "PROXY 10.0.0.1:8080");
 });
+
+import { isDomainRule, normalizeRule, ruleMatches, migrateRule, tabIsProxied } from "../lib/pac.js";
+
+test("domain rule covers the bare domain and subdomains, nothing else", () => {
+  const pac = compilePac(buildPacScript({ ...base, proxyMode: "rules", urlPatterns: ["example.com"] }));
+  assert.equal(pac("https://example.com/"), "PROXY 10.0.0.1:8080");
+  assert.equal(pac("https://www.example.com/a"), "PROXY 10.0.0.1:8080");
+  assert.equal(pac("http://a.b.EXAMPLE.com/"), "PROXY 10.0.0.1:8080");
+  assert.equal(pac("https://notexample.com/"), "DIRECT");
+  assert.equal(pac("http://evil.org/?q=example.com"), "DIRECT");
+  assert.equal(pac("https://example.com.evil.org/"), "DIRECT");
+});
+
+test("domain rules and globs can be mixed", () => {
+  const pac = compilePac(buildPacScript({ ...base, proxyMode: "rules", urlPatterns: ["a.com", "*://b.org/*"] }));
+  assert.equal(pac("https://x.a.com/"), "PROXY 10.0.0.1:8080");
+  assert.equal(pac("https://b.org/"), "PROXY 10.0.0.1:8080");
+  assert.equal(pac("https://c.net/"), "DIRECT");
+});
+
+test("normalizeRule turns *.domain and .domain into a domain rule", () => {
+  assert.equal(normalizeRule(" *.Example.COM "), "example.com");
+  assert.equal(normalizeRule(".example.com"), "example.com");
+  assert.equal(normalizeRule("*://x.com/*"), "*://x.com/*");
+  assert.ok(isDomainRule("1.2.3.4"));
+  assert.ok(!isDomainRule("*x*"));
+});
+
+test("old generated patterns migrate to domain rules, hand-written globs stay", () => {
+  assert.equal(migrateRule("*://*.example.com/*"), "example.com");
+  assert.equal(migrateRule("*example.co.uk*"), "example.co.uk");
+  assert.equal(migrateRule("*1.2.3.4*"), "1.2.3.4");
+  assert.equal(migrateRule("*://example.com/path/*"), "*://example.com/path/*");
+});
+
+test("icon matching agrees with the PAC: https paths are invisible to globs", () => {
+  const st = { ...base, proxyMode: "rules", urlPatterns: ["*://site.com/foo/*"] };
+  const pac = compilePac(buildPacScript(st));
+  for (const url of ["https://site.com/foo/bar", "http://site.com/foo/bar", "https://other.com/"]) {
+    const proxied = pac(url) !== "DIRECT";
+    assert.equal(tabIsProxied(st, url), proxied, url);
+    assert.equal(st.urlPatterns.some((r) => ruleMatches(r, url)), proxied, url);
+  }
+});

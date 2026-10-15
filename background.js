@@ -10,6 +10,8 @@ import {
   buildCheckPac,
   proxyShouldBeActive,
   tabIsProxied,
+  normalizeRule,
+  migrateRule,
 } from "./lib/pac.js";
 import { matchesAutoRules, decideAutoPick } from "./lib/auto.js";
 import { packProxies, unpackProxies, filterProxies, sortForDisplay, countriesOf } from "./lib/proxylist.js";
@@ -84,10 +86,21 @@ async function setProxyList(list) {
 async function migrateStorage() {
   const run = stateChain.then(async () => {
     const raw = (await chrome.storage.local.get("state")).state;
-    if (!raw || !Array.isArray(raw.proxies)) return null;
-    const legacy = raw.proxies;
-    delete raw.proxies;
-    await chrome.storage.local.set({ state: raw });
+    if (!raw) return null;
+    let changed = false;
+    const legacy = Array.isArray(raw.proxies) ? raw.proxies : null;
+    if (legacy) {
+      delete raw.proxies;
+      changed = true;
+    }
+    if (Array.isArray(raw.urlPatterns)) {
+      const migrated = [...new Set(raw.urlPatterns.map(migrateRule))];
+      if (migrated.join("\n") !== raw.urlPatterns.join("\n")) {
+        raw.urlPatterns = migrated;
+        changed = true;
+      }
+    }
+    if (changed) await chrome.storage.local.set({ state: raw });
     return legacy;
   });
   stateChain = run.then(() => {}, () => {});
@@ -759,9 +772,8 @@ const handlers = {
 
   async addUrlPattern(msg) {
     const cur = await getState();
-    const patterns = cur.urlPatterns.includes(msg.pattern)
-      ? cur.urlPatterns
-      : [...cur.urlPatterns, msg.pattern];
+    const added = [].concat(msg.patterns || msg.pattern || []).map(normalizeRule).filter(Boolean);
+    const patterns = [...new Set([...cur.urlPatterns, ...added])];
     await setState({ urlPatterns: patterns });
     await applyProxy();
     await updateAllIcons();

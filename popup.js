@@ -5,6 +5,7 @@ import { initMultiSelect, closeAllDropdowns } from "./multiselect.js";
 import { escHtml, escAttr, setHtml, replaceHtml } from "./lib/html.js";
 import { pKey } from "./lib/proxy.js";
 import { hostToPattern } from "./lib/domains.js";
+import { isDomainRule } from "./lib/pac.js";
 
 const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => [...document.querySelectorAll(sel)];
@@ -655,7 +656,7 @@ function renderPatterns() {
     .map(
       (p) => `
     <li class="pattern-item">
-      <code>${escHtml(p)}</code>
+      <code>${escHtml(p)}</code>${isDomainRule(p) ? '<span class="rule-kind" title="Matches this domain and all its subdomains">+ subdomains</span>' : ""}
       <button class="pattern-remove" data-pattern="${escAttr(p)}" title="Remove">×</button>
     </li>`
     )
@@ -820,7 +821,7 @@ function bindEvents() {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       const host = new URL(tab.url).hostname;
       if (!host) throw new Error("no host");
-      await addPattern(`*://*.${host.replace(/^www\./, "")}/*`);
+      await addPattern(host.replace(/^www\./, ""));
       toast(`Rule added for ${host}`, "ok");
     } catch (_) {
       toast("Can't add a rule for this tab", "err");

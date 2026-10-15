@@ -606,7 +606,8 @@ h1 {
   border: 1px solid var(--border);
   border-radius: 6px;
 }
-.pattern-item code { font-size: 12px; color: var(--text); }
+.pattern-item code { font-size: 12px; color: var(--text); flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.rule-kind { font-size: 11px; color: var(--text-dim); margin: 0 6px; white-space: nowrap; }
 .pattern-remove {
   border: none;
   background: transparent;

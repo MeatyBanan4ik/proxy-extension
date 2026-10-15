@@ -78,3 +78,12 @@ test("a pre-2.2 state with an embedded list is migrated on boot", async () => {
   assert.deepEqual(bg.store.state.urlPatterns, ["a"]);
   assert.equal(bg.store.proxyList.rows[0][1], "4.4.4.4");
 });
+
+test("addUrlPattern normalizes input and old rules are migrated on boot", async () => {
+  const bg = await loadBackground({
+    seed: { state: { urlPatterns: ["*://*.google.com/*", "*example.com*", "*://x.org/a/*"] } },
+  });
+  assert.deepEqual(bg.store.state.urlPatterns, ["google.com", "example.com", "*://x.org/a/*"]);
+  const res = await bg.send({ action: "addUrlPattern", pattern: "*.Site.io" });
+  assert.deepEqual(res.patterns, ["google.com", "example.com", "*://x.org/a/*", "site.io"]);
+});
