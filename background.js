@@ -45,6 +45,8 @@ const DEFAULT_STATE = {
   pingFails: 0,
   userPinned: false, // user hand-picked the active proxy; auto keeps it unless it dies
   autoStalled: false, // auto mode wants a proxy but none is usable
+  httpsOnly: false, // plain http bypasses the proxy (goes DIRECT)
+  webrtcProtect: false, // keep WebRTC from exposing the real IP (needs "privacy")
 };
 
 // ── state helpers ────────────────────────────────────────
@@ -182,6 +184,7 @@ async function applyProxy() {
   // current routing and the run restores settings when it finishes.
   if (currentRun) return;
   const st = await getState();
+  await applyWebRtcPolicy();
   if (!proxyShouldBeActive(st)) return clearProxy();
   // Another extension or a policy owns the setting: set() would throw. The
   // popup reports this via proxyControl in getState.
@@ -202,6 +205,25 @@ async function proxyControlLevel() {
 
 async function clearProxy() {
   await chrome.proxy.settings.clear({ scope: "regular" });
+}
+
+// WebRTC can reveal the real IP over UDP even when HTTP goes through the proxy.
+// "disable_non_proxied_udp" forces it through the proxy or off. The privacy
+// permission is optional and requested by the popup, so chrome.privacy may be
+// missing.
+async function applyWebRtcPolicy() {
+  const setting = chrome.privacy?.network?.webRTCIPHandlingPolicy;
+  if (!setting) return;
+  const st = await getState();
+  try {
+    if (st.webrtcProtect && proxyShouldBeActive(st)) {
+      await setting.set({ value: "disable_non_proxied_udp", scope: "regular" });
+    } else {
+      await setting.clear({ scope: "regular" });
+    }
+  } catch (e) {
+    console.error("[proxy-ext] WebRTC policy:", e);
+  }
 }
 
 async function canControlProxy() {
@@ -796,6 +818,16 @@ const handlers = {
   async setProxyMode(msg) {
     const mode = msg.mode === "all" ? "all" : "rules";
     await setState({ proxyMode: mode });
+    await applyProxy();
+    await updateAllIcons();
+    return popupState();
+  },
+
+  async setProtection(msg) {
+    const patch = {};
+    if ("httpsOnly" in msg) patch.httpsOnly = !!msg.httpsOnly;
+    if ("webrtcProtect" in msg) patch.webrtcProtect = !!msg.webrtcProtect;
+    await setState(patch);
     await applyProxy();
     await updateAllIcons();
     return popupState();

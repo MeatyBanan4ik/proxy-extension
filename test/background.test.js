@@ -144,3 +144,26 @@ test("the list refresh alarm only exists while the extension is in use", async (
   await bg.send({ action: "setEnabled", enabled: false });
   assert.equal(bg.alarms.has("refreshProxies"), false);
 });
+
+test("WebRTC protection follows the proxy state", async () => {
+  const bg = await loadBackground();
+  await bg.send({ action: "setActiveProxy", proxy: P });
+  await bg.send({ action: "setProxyMode", mode: "all" });
+  await bg.send({ action: "setProtection", webrtcProtect: true });
+  assert.equal(bg.privacy.webRTC, undefined); // proxy still off
+  await bg.send({ action: "setEnabled", enabled: true });
+  assert.equal(bg.privacy.webRTC, "disable_non_proxied_udp");
+  await bg.send({ action: "setEnabled", enabled: false });
+  assert.equal(bg.privacy.webRTC, undefined);
+});
+
+test("WebRTC protection is skipped without the optional privacy permission", async () => {
+  const bg = await loadBackground();
+  delete bg.chrome.privacy;
+  await bg.send({ action: "setActiveProxy", proxy: P });
+  await bg.send({ action: "setProxyMode", mode: "all" });
+  await bg.send({ action: "setProtection", webrtcProtect: true });
+  const st = await bg.send({ action: "setEnabled", enabled: true });
+  assert.equal(st.__error, undefined);
+  assert.equal(bg.proxyState.value.mode, "pac_script");
+});

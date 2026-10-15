@@ -127,3 +127,17 @@ test("icon matching agrees with the PAC: https paths are invisible to globs", ()
     assert.equal(st.urlPatterns.some((r) => ruleMatches(r, url)), proxied, url);
   }
 });
+
+test("HTTPS-only sends plain http DIRECT in both modes", () => {
+  for (const st of [
+    { ...base, httpsOnly: true },
+    { ...base, httpsOnly: true, proxyMode: "rules", urlPatterns: ["example.com"] },
+  ]) {
+    const pac = compilePac(buildPacScript(st));
+    assert.equal(pac("https://example.com/"), "PROXY 10.0.0.1:8080");
+    assert.equal(pac("wss://example.com/socket"), "PROXY 10.0.0.1:8080");
+    assert.equal(pac("http://example.com/"), "DIRECT");
+    assert.equal(tabIsProxied(st, "http://example.com/"), false);
+    assert.equal(tabIsProxied(st, "https://example.com/"), true);
+  }
+});

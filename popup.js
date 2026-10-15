@@ -708,6 +708,9 @@ function renderPatterns() {
 function renderModeUI() {
   const mode = state.proxyMode === "all" ? "all" : "rules";
   $$("#modeSeg .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+  $("#allSitesWarning").classList.toggle("hidden", mode !== "all");
+  $("#chkHttpsOnly").checked = !!state.httpsOnly;
+  $("#chkWebRtc").checked = !!state.webrtcProtect;
   $("#rulesBlock").classList.toggle("dimmed", mode === "all");
 }
 
@@ -876,6 +879,26 @@ function bindEvents() {
       renderModeUI();
       updateStatus();
     });
+  });
+
+  $("#chkHttpsOnly").addEventListener("change", async (e) => {
+    state = (await send({ action: "setProtection", httpsOnly: e.target.checked })) || state;
+    renderModeUI();
+  });
+
+  $("#chkWebRtc").addEventListener("change", async (e) => {
+    let on = e.target.checked;
+    if (on) {
+      // Optional permission, requested on this click (needs the user gesture).
+      try {
+        on = await chrome.permissions.request({ permissions: ["privacy"] });
+      } catch (_) {
+        on = false;
+      }
+      if (!on) toast("WebRTC protection needs the privacy permission", "err");
+    }
+    state = (await send({ action: "setProtection", webrtcProtect: on })) || state;
+    renderModeUI();
   });
 
   $("#btnAddPattern").addEventListener("click", () => {

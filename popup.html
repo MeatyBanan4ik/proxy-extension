@@ -193,6 +193,23 @@
       <button class="seg-btn active" data-mode="rules">Only URL rules</button>
       <button class="seg-btn" data-mode="all">All sites</button>
     </div>
+    <div id="allSitesWarning" class="warn-box hidden" role="note">
+      <strong>All your traffic goes through a free, unknown server.</strong>
+      Its operator can see which sites you visit and read or change plain-HTTP pages.
+      Don't sign in to anything important while this is on.
+    </div>
+
+    <div class="setting-card protection">
+      <div class="setting-title">Protection</div>
+      <label class="check-row" title="Plain http:// requests go direct, so the proxy never sees unencrypted traffic">
+        <input type="checkbox" id="chkHttpsOnly" />
+        <span>Proxy HTTPS only — plain HTTP goes direct</span>
+      </label>
+      <label class="check-row" title="Stops WebRTC from revealing your real IP while the proxy is on. Asks for the privacy permission.">
+        <input type="checkbox" id="chkWebRtc" />
+        <span>Block WebRTC IP leaks</span>
+      </label>
+    </div>
 
     <div id="rulesBlock">
       <p class="hint">
